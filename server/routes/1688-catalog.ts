@@ -26,7 +26,7 @@ export const catalogListQuery = z.object({
   category: z.string().trim().min(1).max(200).optional(),
 })
 // Lowest/highest SKU price, else the price ladder, else the reference price.
-const priceSql = (agg: 'min' | 'max') => `coalesce(
+export const priceSql = (agg: 'min' | 'max') => `coalesce(
   (SELECT ${agg}((x->>'price')::numeric) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(l.snapshot->'skuInfos')='array' THEN l.snapshot->'skuInfos' ELSE '[]' END) x WHERE x->>'price' ~ '^[0-9]+(\\.[0-9]+)?$'),
   (SELECT ${agg}((x->>'price')::numeric) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(l.snapshot->'saleInfo'->'priceRanges')='array' THEN l.snapshot->'saleInfo'->'priceRanges' ELSE '[]' END) x WHERE x->>'price' ~ '^[0-9]+(\\.[0-9]+)?$'),
   CASE WHEN l.snapshot->>'referencePrice' ~ '^[0-9]+(\\.[0-9]+)?$' THEN (l.snapshot->>'referencePrice')::numeric END)::float`

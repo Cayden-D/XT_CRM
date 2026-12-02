@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import sharp from 'sharp'
+import { financials } from '../shared/product-library.js'
+
+process.env.OSS_REGION='oss-cn-beijing';process.env.OSS_BUCKET='library-fixture'
+process.env.OSS_ACCESS_KEY_ID='fixture';process.env.OSS_ACCESS_KEY_SECRET='fixture'
+process.env.OSS_CUSTOM_DOMAIN='https://images.example.com'
+const {default:OSS}=await import('ali-oss'),originalPut=OSS.prototype.put
+const objects=new Map<string,Buffer>()
+;(OSS.prototype as any).put=async(key:string,data:Buffer)=>{objects.set(key,data);return {}}
+const [{buildApp},{db},{saveConnection}]=await Promise.all([import('../server/app.js'),import('../server/db.js'),import('../server/integrations/1688.js')])
+const app=await buildApp(),originalFetch=globalThis.fetch,tenants:string[]=[]
+let networkCalls=0
+globalThis.fetch=async()=>{networkCalls++;throw new Error('The system catalogue must not call the platform or a model')}
+try{
+  for(let i=0;i<2;i++)tenants.push((await db.query('INSERT INTO tenants(name,slug)VALUES($1,$2) RETURNING id',['系统目录测试',`library-${randomUUID()}`])).rows[0].id)
+  const t=tenants[0],actor=(await db.query("INSERT INTO users(tenant_id,email,display_name,status)VALUES($1,$2,'目录管理员','active')RETURNING id",[t,`${randomUUID()}@fixture.local`])).rows[0].id
+  const auth=(permissions=['*'],tenantId=t)=>({authorization:`Bearer ${app.jwt.sign({sub:actor,tenantId,email:'fixture',displayName:'目录管理员',roles:[],permissions})}`})
+  const call=(method:'GET'|'POST'|'PUT'|'PATCH'|'DELETE',url:string,payload?:object,headers=auth())=>app.inject({method,url,headers,...(payload?{payload}:{})})
+  const list=async(query='',headers=auth())=>{const r=await call('GET',`/api/products/library${query}`,undefined,headers);assert.equal(r.statusCode,200,r.body);return r.json()}
+  assert.equal((await call('GET','/api/products/library',undefined,auth(['customer_ops:read']))).statusCode,403)
+  assert.equal((await call('POST','/api/products/library',{},auth(['product:read']))).statusCode,403)
+  const upload=await call('POST','/api/products/library/images',{content:(await sharp({create:{width:600,height:400,channels:3,background:'#dce7ec'}}).png().toBuffer()).toString('base64')},auth(['product:create']))
+  assert.equal(upload.statusCode,201,upload.body)
+  const photo=upload.json().data
+  assert.match(photo.ref,/^library-image:/);assert.match(photo.url,/^https:\/\/images.example.com\//)
+  const input={sku:`P-${randomUUID().slice(0,8)}`,name:'智能便携充气泵 100%',type:'stock',group:'车载电器',category:'汽车用品',supplierName:'本公司',referenceUrl:null,description:'可直接存入系统的产品资料',status:'active',images:[photo.ref],detailImages:['https://cbu01.alicdn.com/img/ibank/details.jpg'],salePrice:80,costPrice:40,taxFee:3,otherFee:2,prices:[{minQuantity:10,unitPrice:75,customerLevel:null}],
+    variants:[{label:'黑色',attributes:{颜色:'黑色'},image:photo.ref,salePrice:80,stock:20,costPrice:null,taxFee:null,otherFee:null},{label:'白色',attributes:{颜色:'白色'},image:'https://cbu01.alicdn.com/img/ibank/white.jpg',salePrice:100,stock:10,costPrice:70,taxFee:4,otherFee:6}],attributes:[{label:'材质',value:'ABS',groupName:'产品特性',confirmed:true}],measurement:{revision:0,net_weight_g:300,product_length_mm:180,package_weight_g:450,carton_quantity:24}}
+  const made=await call('POST','/api/products/library',input)
+  assert.equal(made.statusCode,201,made.body)
+  let product=made.json().data
+  const id=product.id
+  assert.equal(product.image_refs[0],photo.ref)
+  assert.match(product.images[0],/^https:\/\/images.example.com\//)
+  assert.equal(product.variants[0].image_ref,photo.ref)
+  const {loadReviewedVariants}=await import('../server/integrations/1688-collected-skus.js')
+  const reviewed=await loadReviewedVariants(t,id)
+  assert.match(reviewed[0].image_url!,/^https:\/\/images.example.com\//,'publishing SKU mapper receives an image URL, never an internal ref')
+  const {resolveLibraryImages}=await import('../server/integrations/product-library-images.js')
+  assert.match((await resolveLibraryImages([{images:[photo.ref]}],t))[0].images[0],/^https:\/\/images.example.com\//,'draft creation resolves stable main image refs')
+  assert.deepEqual(product.financials,{sale:80,cost:40,tax:3,other:2,profit:35,margin:43.75})
+  assert.equal(product.variants[1].financials.profit,20)
+  assert.equal(product.measurement.carton_quantity,24)
+  assert.equal(product.prices.length,1);assert.equal(Number(product.prices[0].unit_price),75)
+  assert.equal(product.specifications['材质'],'ABS')
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM integration_1688_publish_drafts WHERE tenant_id=$1',[t])).rows[0].n,0,'saving does not prepare or publish a platform offer')
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM integration_1688_listings WHERE tenant_id=$1',[t])).rows[0].n,0)
+  let page=await list()
+  assert.equal(page.total,1)
+  assert.deepEqual(page.data[0].summary.profit,{min:20,max:35})
+  assert.deepEqual(page.data[0].summary.cost,{min:40,max:70})
+  assert.equal((await list('?search=100%25')).total,1,'literal percent in search')
+  assert.equal((await list('?type=oem')).total,0)
+  assert.equal((await list('?group='+encodeURIComponent('车载电器'))).total,1)
+  assert.equal((await list('?origin=platform')).total,0)
+  assert.equal((await list('?page=99&pageSize=1')).total,1)
+  assert.equal((await list('',auth(['product:read'],tenants[1]))).total,0)
+  assert.equal((await call('GET',`/api/products/library/products/${id}`,undefined,auth(['product:read'],tenants[1]))).statusCode,404)
+  const legacy=await call('GET',`/api/products/${id}`,undefined,auth(['customer_ops:read']))
+  assert.equal(legacy.json().data.cost_price,undefined,'legacy picker permission cannot expose new internal costs')
+  assert.match(legacy.json().data.images[0],/^https:\/\/images.example.com/,'old product readers receive refreshed image previews')
+  const foreign=await call('POST','/api/products/library',{...input,sku:'foreign-image'},auth(['*'],tenants[1]))
+  assert.equal(foreign.statusCode,400,foreign.body)
+  const second=await call('POST','/api/products/library',{...input,sku:'OEM-1',name:'OEM 定制机型',type:'oem',images:[],variants:[],costPrice:null,taxFee:null,otherFee:null,measurement:undefined})
+  assert.equal(second.statusCode,201,second.body)
+  const unknown=(await list('?type=oem')).data[0]
+  assert.equal(unknown.summary.profit.min,null)
+  assert.equal(unknown.summary.incomplete,1,'missing costs are never treated as a zero cost')
+  assert.equal((await call('POST','/api/products/library',{...input,sku:input.sku})).statusCode,409)
+  assert.equal((await call('POST','/api/products/library',{...input,sku:'bad-money',costPrice:-1})).statusCode,400)
+  assert.equal((await call('POST','/api/products/library',{...input,sku:'bad-image',images:['javascript:alert(1)']})).statusCode,400)
+
+  // The whole editor is transactional and detects concurrent changes, including edits through the old API.
+  const editable=()=>({...input,revision:product.catalog_revision,measurement:{...input.measurement,revision:product.measurement.revision},variants:input.variants.map((v,i)=>({...v,id:product.variants[i].id}))})
+  const concurrent=await Promise.all([call('PUT',`/api/products/library/products/${id}`,{...editable(),name:'更新 A'}),call('PUT',`/api/products/library/products/${id}`,{...editable(),name:'更新 B'})])
+  assert.deepEqual(concurrent.map(r=>r.statusCode).sort(),[200,409])
+  product=concurrent.find(r=>r.statusCode===200)!.json().data
+  const prior=product.name,revision=product.catalog_revision
+  const bad=await call('PUT',`/api/products/library/products/${id}`,{...editable(),name:'必须回滚',variants:[{...input.variants[0],id:randomUUID()}]})
+  assert.equal(bad.statusCode,400,bad.body)
+  const afterBad=(await call('GET',`/api/products/library/products/${id}`)).json().data
+  assert.equal(afterBad.name,prior);assert.equal(afterBad.catalog_revision,revision)
+  const reversed=editable();reversed.variants.reverse()
+  const reordered=await call('PUT',`/api/products/library/products/${id}`,reversed)
+  assert.equal(reordered.statusCode,200,reordered.body)
+  assert.deepEqual(reordered.json().data.variants.map((v:any)=>v.id),reversed.variants.map(v=>v.id))
+  product=reordered.json().data
+  const stale=editable()
+  await call('PATCH',`/api/products/${id}`,{description:'旧接口修改'})
+  assert.equal((await call('PUT',`/api/products/library/products/${id}`,stale)).statusCode,409)
+
+  // Unprofiled platform offers and local products share one list; creating a local profile never duplicates an item.
+  const shop=await saveConnection(t,actor,{aliId:`library-${randomUUID()}`,access_token:'fixture',expires_in:36000})
+  const listing=(await db.query(`INSERT INTO integration_1688_listings(tenant_id,connection_id,offer_id,title,status,snapshot)VALUES($1,$2,'750001','平台现货','published',$3)RETURNING id`,[t,shop.id,JSON.stringify({productCargoNumber:'PL-1',image:{images:['https://cbu01.alicdn.com/img/ibank/platform.jpg']},skuInfos:[{specId:'red',price:45,amountOnSale:5,skuImageUrl:'https://cbu01.alicdn.com/img/ibank/red.jpg',attributes:[{attributeDisplayName:'颜色',attributeValue:'红色'}]}]})])).rows[0].id
+  page=await list('?origin=platform');assert.equal(page.total,1);assert.equal(page.data[0].kind,'listing')
+  const beforeTotal=(await list()).total
+  const profile=await call('POST',`/api/products/catalog/listings/${listing}/profile`,{})
+  assert.equal(profile.statusCode,201,profile.body)
+  const profileId=profile.json().data.productId
+  page=await list('?origin=platform');assert.equal(page.total,1);assert.equal(page.data[0].kind,'product');assert.equal(page.data[0].id,profileId)
+  assert.equal((await list()).total,beforeTotal)
+  const profileData=(await call('GET',`/api/products/library/products/${profileId}`)).json().data
+  assert.equal(profileData.variants[0].image_ref,'https://cbu01.alicdn.com/img/ibank/red.jpg')
+  const removeBound={...input,sku:profileData.sku,name:'删除关联规格',revision:profileData.catalog_revision,images:[],variants:[],attributes:[],measurement:undefined}
+  assert.equal((await call('PUT',`/api/products/library/products/${profileId}`,removeBound)).statusCode,409)
+  assert.equal((await call('DELETE',`/api/products/${profileId}`)).statusCode,204)
+  assert.equal((await list('?origin=platform')).data[0].kind,'listing','a removed local profile cannot hide a live platform offer')
+  assert.equal((await call('POST',`/api/products/catalog/listings/${listing}/profile`,{})).json().data.productId,profileId)
+  assert.equal((await list('?origin=platform')).data[0].kind,'product')
+  assert.deepEqual(financials({salePrice:.3,costPrice:.1,taxFee:.1,otherFee:0}).profit,.1)
+  assert.equal(financials({salePrice:0,costPrice:2,taxFee:0,otherFee:0}).margin,null)
+  assert.equal(financials({salePrice:1,costPrice:2,taxFee:0,otherFee:0}).profit,-1)
+  assert.equal(networkCalls,0)
+  console.log(JSON.stringify({localSave:'ok',photos:'ok',skuPricing:'ok',taxProfit:'ok',missingCosts:'ok',classification:'ok',unifiedCatalog:'ok',profileDedup:'ok',skuIdentity:'ok',boundSkuProtection:'ok',atomicSave:'ok',concurrency:'ok',permissions:'ok',isolation:'ok',livePlatformCalls:0}))
+}finally{
+  globalThis.fetch=originalFetch;OSS.prototype.put=originalPut
+  for(const t of tenants){await db.query('DELETE FROM audit_logs WHERE tenant_id=$1',[t]);await db.query('DELETE FROM tenants WHERE id=$1',[t])}
+  await app.close();await db.end()
+}

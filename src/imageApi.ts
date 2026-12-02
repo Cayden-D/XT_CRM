@@ -2,16 +2,16 @@ import { download, request } from './api'
 
 export type Finding = { readable:boolean; watermark:boolean; rightsRisk:boolean; reason:string }
 export type SuiteType = 'suite_hero'|'suite_white'|'suite_scene'|'suite_detail'|'suite_model'|'suite_selling'|'suite_spec'
-export type ImageOperation = 'upload'|'white_bg'|'background'|'resize'|SuiteType
+export type ImageOperation = 'upload'|'white_bg'|'background'|'resize'|'sku_restyle'|SuiteType
 export type ImageAsset = {
   id:string; collected_product_id:string|null; batch_id:string|null; operation:ImageOperation; label:string; provider:'local'|'qwen'|'apimart'; model:string|null
   source_url:string|null; replaces_index:number|null; options:Record<string,unknown>; status:'pending'|'processing'|'completed'|'failed'; width:number|null; height:number|null
   findings:Finding|null; error:string|null; cost:string|null; trigger:'manual'|'agent'; created_at:string; url:string|null; risky:boolean; product_title?:string|null
   photo_status:'uploading'|'uploaded'|'unknown'|null; photo_url:string|null; photo_connection_id:string|null; photo_album_id:string|null
-  applied_to:{ collectedProductId:string; index:number; placement:'replace'|'append'|'detail'; previousUrl:string|null; productId:string|null }|null; applied_at:string|null
+  applied_to:{ collectedProductId:string; index:number; placement:'replace'|'append'|'detail'|'sku'; variantIds?:string[]; previousUrl:string|null; productId:string|null }|null; applied_at:string|null
 }
 export type AlbumShop = { id:string; display_name:string; status:string; album_id:string|null }
-export type ImageSettings = { auto_replace:boolean; suite_model:'gpt-image-2.5-flare'|'gpt-image-2.5-sunburst'; suite_quality:'low'|'medium'|'high'|'xhigh'; hero_badges:string[]; enabled_at:string|null; revision:number }
+export type ImageSettings = { auto_replace:boolean; auto_restyle_sku:boolean; suite_model:'gpt-image-2.5-flare'|'gpt-image-2.5-sunburst'; suite_quality:'low'|'medium'|'high'|'xhigh'; hero_badges:string[]; enabled_at:string|null; revision:number }
 export type HeroTemplateMode = 'none'|'tuoyang-v1'|'custom-v1'
 export type CustomHeroTemplate = { id:string; name:string; previewUrl:string|null; adaptive:boolean }
 export type HeroTemplateShop = { id:string; display_name:string; mode:HeroTemplateMode; revision:number; activeTemplateId:string|null; templates:CustomHeroTemplate[]; heroOrigin:string|null; heroNotes:string[] }
@@ -36,7 +36,7 @@ export const flagged = (f:Finding|null|undefined) => Boolean(f && (!f.readable |
 const base = '/api/image-workshop'
 const json = (method:string, body:unknown) => ({ method, body:JSON.stringify(body) })
 export const getImageSettings = () => request<{data:ImageSettings;services:ImageServices}>(`${base}/settings`)
-export const saveImageSettings = (input:{autoReplace:boolean;suiteModel:string;suiteQuality:string;heroBadges?:string[];revision:number;confirmed?:boolean}) => request<{data:ImageSettings}>(`${base}/settings`, json('PUT', input))
+export const saveImageSettings = (input:{autoReplace:boolean;autoRestyleSku?:boolean;suiteModel:string;suiteQuality:string;heroBadges?:string[];revision:number;confirmed?:boolean}) => request<{data:ImageSettings}>(`${base}/settings`, json('PUT', input))
 export const getHeroTemplateShops = () => request<{data:HeroTemplateShop[]}>(`${base}/hero-templates`)
 export const saveHeroTemplate = (id:string, input:{mode:HeroTemplateMode;revision:number;templateId?:string}) => request<{data:HeroTemplateShop}>(`${base}/hero-templates/${id}`, json('PUT', input))
 export const saveShopHeroCopy = (id:string, input:{origin:string|null;notes:string[];revision:number}) => request<{data:HeroTemplateShop}>(`${base}/hero-templates/${id}/copy`, json('PUT', input))

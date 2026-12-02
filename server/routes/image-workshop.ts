@@ -24,20 +24,20 @@ const idParams = z.object({ id: z.string().uuid() })
 const shopInput = z.string().uuid().nullable().optional()
 const source = z.object({ url: z.string().max(2000).optional(), assetId: z.string().uuid().optional() }).strict().refine(s => Boolean(s.url) !== Boolean(s.assetId), '请选择一张图片。')
 const RESIZE_PRESETS = { '800x800': [800, 800], '750x1000': [750, 1000], '1000x1000': [1000, 1000], '1080x1080': [1080, 1080], '1200x1200': [1200, 1200], '790x1000': [790, 1000] } as const
-const operationNames: Record<string, string> = { upload: '上传', white_bg: '白底图', background: '换背景', resize: '改尺寸', ...suiteNames, ...detailNames }
+const operationNames: Record<string, string> = { upload: '上传', white_bg: '白底图', background: '换背景', resize: '改尺寸', sku_restyle: 'SKU 图微调', ...suiteNames, ...detailNames }
 const audit = (request: FastifyRequest, action: string, entityId: string, data: object) => db.query(
   "INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,after_data,request_id)VALUES($1,$2,$3,'image_asset',$4,$5,$6)",
   [tenant(request), request.authUser.sub, action, entityId, JSON.stringify(data), request.id])
 
 export async function present(row: Record<string, any>) {
   const { oss_key, tenant_id, task_id, lease_until, next_poll_at, reference_urls, ...rest } = row
-  const { heroFrameKey: _heroFrameKey, ...options } = rest.options ?? {}
-  return { ...rest, options, label: operationNames[row.operation] ?? row.operation, url: oss_key && row.status === 'completed' ? await imageUrl(oss_key, tenant_id) : null, risky: row.status === 'completed' && (!row.findings || flagged(row.findings)) }
+  const { heroFrameKey: _heroFrameKey, skuTextModel: _skuTextModel, skuVariants: _skuVariants, ...options } = rest.options ?? {}
+  return { ...rest, options, label: row.operation === 'sku_restyle' && options.skuLabels?.length ? `SKU 图微调 · ${String(options.skuLabels[0]).slice(0, 60)}` : operationNames[row.operation] ?? row.operation, url: oss_key && row.status === 'completed' ? await imageUrl(oss_key, tenant_id) : null, risky: row.status === 'completed' && (!row.findings || flagged(row.findings)) }
 }
 export const assetColumns = 'id,tenant_id,collected_product_id,batch_id,operation,provider,model,source_url,reference_urls,replaces_index,options,status,task_id,lease_until,next_poll_at,oss_key,width,height,bytes,findings,error,cost,trigger,photo_status,photo_url,photo_connection_id,photo_album_id,photo_uploaded_at,applied_to,applied_at,created_at,updated_at'
 async function settingsOf(tenantId: string) {
-  return (await db.query('SELECT auto_replace,suite_model,suite_quality,hero_badges,enabled_at,revision,updated_at FROM image_workshop_settings WHERE tenant_id=$1', [tenantId])).rows[0]
-    ?? { auto_replace: false, suite_model: 'gpt-image-2.5-flare', suite_quality: 'medium', hero_badges: HERO_BADGES, enabled_at: null, revision: 0, updated_at: null }
+  return (await db.query('SELECT auto_replace,auto_restyle_sku,suite_model,suite_quality,hero_badges,enabled_at,revision,updated_at FROM image_workshop_settings WHERE tenant_id=$1', [tenantId])).rows[0]
+    ?? { auto_replace: false, auto_restyle_sku: false, suite_model: 'gpt-image-2.5-flare', suite_quality: 'medium', hero_badges: HERO_BADGES, enabled_at: null, revision: 0, updated_at: null }
 }
 const RATIOS = [[1, 1], [4, 3], [3, 4], [3, 2], [2, 3]] as const
 const nearestRatio = (size: { width: number; height: number } | null) => {
@@ -71,23 +71,27 @@ export async function imageWorkshopRoutes(app: FastifyInstance) {
   }))
 
   app.put('/settings', { preHandler: requirePermission('integration:manage') }, async request => {
-    const input = z.object({ autoReplace: z.boolean(), suiteModel: z.enum(SUITE_MODELS).optional(), suiteQuality: z.enum(SUITE_QUALITIES),
+    const input = z.object({ autoReplace: z.boolean(), autoRestyleSku: z.boolean().optional(), suiteModel: z.enum(SUITE_MODELS).optional(), suiteQuality: z.enum(SUITE_QUALITIES).optional(),
       // 1688 首图 core terms: each short and plain text, at most MAX_HERO_BADGES, no duplicates.
       heroBadges: z.array(z.string().trim().min(1, '优势不能为空。').max(12, '每条优势最多 12 个字。').regex(/^[^<>\n\r]+$/)).max(MAX_HERO_BADGES, `首图优势最多 ${MAX_HERO_BADGES} 条。`).refine(v => new Set(v).size === v.length, '首图优势有重复。').optional(),
       revision: z.number().int().min(0), confirmed: z.boolean().optional() }).strict().parse(request.body)
     // Consent is asked when switching on, not again for every later change while it stays on.
     const current = await settingsOf(tenant(request))
     if (input.autoReplace && !current.auto_replace && !input.confirmed) throw new IntegrationError('CONFIRM_REQUIRED', '开启前请确认图片资料发送至模型服务并产生费用。', 400)
+    if (input.autoRestyleSku && !current.auto_restyle_sku && !input.confirmed) throw new IntegrationError('CONFIRM_REQUIRED', '开启 SKU 图微调前请确认额外的生图及一致性校验费用。', 400)
+    if (input.autoReplace && (input.autoRestyleSku ?? current.auto_restyle_sku) && !config.DASHSCOPE_API_KEY) throw new IntegrationError('LLM_NOT_CONFIGURED', 'SKU 图一致性校验服务暂不可用，请联系管理员。', 503)
     if (input.autoReplace && !apimartConfigured()) throw new IntegrationError('APIMART_NOT_CONFIGURED', '请先在服务器配置 APIMART_API_KEY。', 503)
     for (const badge of input.heroBadges ?? []) checkPrompt(badge)
-    const saved = (await db.query(`INSERT INTO image_workshop_settings(tenant_id,auto_replace,suite_model,suite_quality,hero_badges,enabled_at,revision,updated_by)
-      VALUES($1,$2,$3,$4,coalesce($7::jsonb,$8::jsonb),CASE WHEN $2 THEN now() END,1,$6) ON CONFLICT(tenant_id) DO UPDATE SET auto_replace=excluded.auto_replace,suite_model=excluded.suite_model,suite_quality=excluded.suite_quality,
+    const saved = (await db.query(`INSERT INTO image_workshop_settings(tenant_id,auto_replace,auto_restyle_sku,suite_model,suite_quality,hero_badges,enabled_at,revision,updated_by)
+      SELECT $1,$2,coalesce($9::boolean,false),$3,$4,coalesce($7::jsonb,$8::jsonb),CASE WHEN $2 THEN now() END,1,$6
+      WHERE $5::int=0 OR EXISTS(SELECT 1 FROM image_workshop_settings WHERE tenant_id=$1)
+      ON CONFLICT(tenant_id) DO UPDATE SET auto_replace=excluded.auto_replace,auto_restyle_sku=coalesce($9::boolean,image_workshop_settings.auto_restyle_sku),suite_model=excluded.suite_model,suite_quality=excluded.suite_quality,
       hero_badges=CASE WHEN $7::jsonb IS NULL THEN image_workshop_settings.hero_badges ELSE excluded.hero_badges END,
       enabled_at=CASE WHEN excluded.auto_replace AND NOT image_workshop_settings.auto_replace THEN now() WHEN excluded.auto_replace THEN image_workshop_settings.enabled_at END,
       revision=image_workshop_settings.revision+1,updated_by=excluded.updated_by,updated_at=now() WHERE image_workshop_settings.revision=$5 RETURNING tenant_id`,
-    [tenant(request), input.autoReplace, input.suiteModel ?? current.suite_model, input.suiteQuality, input.revision, request.authUser.sub, input.heroBadges ? JSON.stringify(input.heroBadges) : null, JSON.stringify(HERO_BADGES)])).rows[0]
+    [tenant(request), input.autoReplace, input.suiteModel ?? current.suite_model, input.suiteQuality ?? current.suite_quality, input.revision, request.authUser.sub, input.heroBadges ? JSON.stringify(input.heroBadges) : null, JSON.stringify(HERO_BADGES), input.autoRestyleSku ?? null])).rows[0]
     if (!saved) throw new IntegrationError('SETTINGS_CONFLICT', '设置已被他人修改，请刷新后重试。', 409)
-    await audit(request, 'image.settings.update', randomUUID(), { autoReplace: input.autoReplace, suiteModel: input.suiteModel, suiteQuality: input.suiteQuality, heroBadges: input.heroBadges })
+    await audit(request, 'image.settings.update', randomUUID(), { autoReplace: input.autoReplace, autoRestyleSku: input.autoRestyleSku, suiteModel: input.suiteModel, suiteQuality: input.suiteQuality, heroBadges: input.heroBadges })
     return { data: await settingsOf(tenant(request)) }
   })
 

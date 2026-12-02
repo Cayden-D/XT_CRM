@@ -29,6 +29,9 @@ const app = await (await import('../server/app.js')).buildApp()
 const png = await sharp({ create: { width: 800, height: 800, channels: 3, background: '#cfd8dc' } }).png().toBuffer()
 const schema = { global: { systemParam: { catId: '101' } }, data: { title: { fields: { label: '标题', required: true, maxLength: 100 } }, primaryPicture: { fields: { label: '主图', required: true, maxItems: 5 } }, description: { fields: { label: '详情', required: true, value: { detailList: [{ id: '0', title: '图文详情', content: null, contentUrl: null, isRequired: true }], smartDetail: { kept: true }, sizeTableDescriptionBlackIdList: '[1]' } } }, catProp: { fields: { label: '属性', dataSource: [{ name: 'p-brand', label: '品牌', uiType: 'input' }] } }, beginAmount: { fields: { label: '最小起订量' } }, saleProp: { fields: { dataSource: [{ name: 'p-3216', propertyId: 3216, label: '颜色', required: true, supportImg: true, customizable: true, fieldType: 'string' }] } }, skuTable: { fields: { column: [] } }, officialLogistics: { fields: { label: '件重尺' } }, priceRange: { fields: { label: '报价', required: true, column: [{ name: 'pricerange_beginAmount', required: true, uiType: 'cbunumber' }, { name: 'pricerange_price', required: true, uiType: 'cbunumber' }] } } } }
 const failedTasks = new Set<string>()
+const submissions: { id:string; body:any }[] = []
+const skuChecks = new Map<string, number>()
+let skuAlwaysMismatch = false, skuUploadFailures = 0, skuCheckOverride:unknown = undefined, skuEditOnUpload:string|null = null
 let publishOfferId = '990001'
 let albumUploads = 0, published: any = null, submits = 0, visionCalls = 0, addCalls = 0, listFails = true, uploadFailures = 0, uploadAttempts = 0, unreachable = 0
 const fullAlbums = new Set<string>()
@@ -41,6 +44,17 @@ globalThis.fetch = async (input, init) => {
   const url = String(input)
   if (url.endsWith('/chat/completions')) {
     const body = JSON.parse(String(init?.body)), content = body.messages.at(-1).content
+    if (String(body.messages[0].content).includes('SKU 图片一致性检查器')) {
+      assert.equal(content.length, 2)
+      if (skuCheckOverride !== undefined) return reply({choices:[{finish_reason:'stop',message:{content:JSON.stringify(skuCheckOverride)}}]})
+      const original = content[0].image_url.url as string
+      assert.ok(original.includes('/sku-'), 'compare with the matching SKU original')
+      assert.ok(content[1].image_url.url.startsWith('https://images.example.com/'))
+      const attempt = (skuChecks.get(original) ?? 0) + 1; skuChecks.set(original, attempt)
+      if (original.includes('sku-mark') && attempt === 1) return new Response('{}', {status:500})
+      const sameProduct = !skuAlwaysMismatch && !(original.includes('sku-white') && attempt === 1)
+      return reply({ choices:[{finish_reason:'stop',message:{content:JSON.stringify({sameProduct,textAccurate:true,presentationChanged:true,reason:sameProduct?'商品和规格一致':'商品颜色发生变化'})}}] })
+    }
     if (Array.isArray(content) && String(body.messages[0].content).includes('视觉检查器')) {
       visionCalls++
       const images = content.filter((c: any) => c.type === 'image_url').map((c: any) => c.image_url.url as string)
@@ -52,7 +66,7 @@ globalThis.fetch = async (input, init) => {
     const answer = system.includes('资料整理器') ? { title: '车载香薰机', catProp: {}, unknown: [] } : { fields: [], cannot: [] }
     return reply({ model: 'qwen3.8-flash', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(answer) } }] })
   }
-  if (url === 'https://apimart.fixture.invalid/v1/images/generations') { submits++; return reply({ code: 200, data: [{ status: 'submitted', task_id: `task_${submits}` }] }) }
+  if (url === 'https://apimart.fixture.invalid/v1/images/generations') { submits++; const id = `task_${submits}`; submissions.push({id,body:JSON.parse(String(init?.body))}); return reply({ code: 200, data: [{ status: 'submitted', task_id: id }] }) }
   if (url.startsWith('https://apimart.fixture.invalid/v1/tasks/') && failedTasks.has(url.split('/').pop()!)) return reply({ code: 200, data: { status: 'failed', error: { message: 'Your request did not pass content safety review.' } } })
   if (url.startsWith('https://apimart.fixture.invalid/v1/tasks/')) return reply({ code: 200, data: { id: url.split('/').pop(), status: 'completed', progress: 100, cost: 0.01, result: { images: [{ url: ['https://upload.apimart.fixture/f/image/x.png'], expires_at: 1789000000 }] } } })
   // The collected SKU picture, read so it can be copied into the shop album.
@@ -86,7 +100,12 @@ globalThis.fetch = async (input, init) => {
   // `uploadFailures` makes the next uploads time out (outcome unknown).
   if (url.includes('alibaba.photobank.photo.add') && (uploadAttempts++, uploadFailures > 0)) { uploadFailures--; throw new TypeError('fetch failed') }
   if (url.includes('alibaba.photobank.photo.add')) {
-    const albumId = String((init?.body as FormData).get('albumID'))
+    const form=init?.body as FormData
+    if (skuEditOnUpload && String((form.get('imageBytes') as File).name).includes('sku_restyle')) {
+      await db.query("UPDATE collected_product_variants SET label='已修改的规格',attributes='{\"颜色\":\"已修改\"}' WHERE collected_product_id=$1",[skuEditOnUpload]);skuEditOnUpload=null
+    }
+    if (skuUploadFailures > 0 && String((form.get('imageBytes') as File).name).includes('sku_restyle')) { skuUploadFailures--; throw new TypeError('fixture SKU upload timeout') }
+    const albumId = String(form.get('albumID'))
     if (fullAlbums.has(albumId) || (albumId === '777' && capacityLimit !== null && albumUploads >= capacityLimit)) {
       return reply({ error_code: '0', result: { errorCode: 13, errorMsg: 'fixture album full' } })
     }
@@ -106,7 +125,7 @@ try {
   tenants.push(tenant)
   const actor = (await db.query("INSERT INTO users(tenant_id,email,display_name,status)VALUES($1,$2,'采集员','active')RETURNING id", [tenant, `${randomUUID()}@fixture.local`])).rows[0].id
   const token = (permissions = ['*']) => app.jwt.sign({ sub: actor, tenantId: tenant, email: 'fixture', displayName: '采集员', roles: [], permissions })
-  const api = (method: 'GET' | 'POST', url: string, payload?: object, bearer = token()) => app.inject({ method, url, headers: { authorization: `Bearer ${bearer}` }, ...(payload ? { payload } : {}) })
+  const api = (method: 'GET' | 'POST' | 'PUT', url: string, payload?: object, bearer = token()) => app.inject({ method, url, headers: { authorization: `Bearer ${bearer}` }, ...(payload ? { payload } : {}) })
   const retry = (ids: string[], bearer?: string) => api('POST', '/api/integrations/1688/agent/queue-jobs/retry', { collectedProductIds: ids }, bearer)
   // Listing collected products costs team credits; this team has enough for the whole test.
   await db.query('INSERT INTO team_ai_settings(owner_user_id,tenant_id,credits) VALUES($1,$2,1000)', [actor, tenant])
@@ -381,7 +400,119 @@ try {
   assert.equal(retryPublished.status, 'published', retryPublished.message)
   assert.equal(submits - submissionsBeforeRetry, 9, 'upload and publishing do not regenerate pictures')
 
-  console.log(JSON.stringify({ offKeepsBlocking: 'ok', generatesEight: 'ok', shopTemplates: 'ok', albumFailureStops: 'ok', albumCreatedOnce: 'ok', albumFoundByName: 'ok', albumRolloverRecovery: 'ok', retryReusesBatch: 'ok', publishedUnchecked: 'ok', skuAsCollected: 'ok', heroCopy: 'ok', sourcePackage: 'ok', generationRetried: 'ok', retryContinuesListing: 'ok', uploadRetried: 'ok', ossSavedAgain: 'ok', creditsChecked: 'ok', creditsCharged: 'ok', autoResume: 'ok', livePlatformWrites: 0 }))
+  // Optional SKU restyling: distinct originals only, exact variant mapping, consistency rejection and storage retry.
+  const imageConfig = async () => (await api('GET','/api/image-workshop/settings')).json().data
+  const setSkuRestyle = async (on:boolean) => {
+    const cfg=await imageConfig()
+    const result=await api('PUT','/api/image-workshop/settings',{autoReplace:true,autoRestyleSku:on,revision:cfg.revision,confirmed:true})
+    assert.equal(result.statusCode,200,result.body)
+    return result.json().data
+  }
+  assert.equal((await imageConfig()).auto_restyle_sku,false,'default preserves SKU originals')
+  await setSkuRestyle(true)
+  const skuSource=await collect(connection.id)
+  const addVariant=async (id:string,position:number,label:string,url:string|null)=>db.query(`INSERT INTO collected_product_variants(tenant_id,collected_product_id,position,label,attributes,image_url,price,stock)
+    VALUES($1,$2,$3,$4,$5,$6,39,10) RETURNING id`,[tenant,id,position,label,JSON.stringify({颜色:label}),url])
+  await addVariant(skuSource,1,'白色',cdn('sku-white'))
+  await addVariant(skuSource,2,'黑色加量装',cdn('sku-mark'))
+  await addVariant(skuSource,3,'透明款',null)
+  const beforeSkuSubmits=submits, originalSkuRows=(await db.query('SELECT * FROM collected_product_variants WHERE collected_product_id=$1 ORDER BY position',[skuSource])).rows
+  const skuJob=await run(skuSource)
+  assert.equal(skuJob.status,'queued',skuJob.message)
+  assert.match(skuJob.message,/微调 2 张 SKU 图/)
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM image_assets WHERE batch_id=$1',[skuJob.report.imageBatch])).rows[0].n,10)
+  await setSkuRestyle(false) // changing the setting cannot change an in-flight batch
+  for(let i=0;i<8;i++)await drain()
+  const skuAssets=(await db.query("SELECT * FROM image_assets WHERE collected_product_id=$1 AND operation='sku_restyle' ORDER BY source_url",[skuSource])).rows
+  assert.equal(skuAssets.length,2)
+  assert.ok(skuAssets.every(a=>a.status==='completed'))
+  assert.ok(skuAssets.every(a=>a.options.brand===undefined&&a.options.heroFrame===undefined))
+  const black=skuAssets.find(a=>a.source_url===cdn('sku-mark')),white=skuAssets.find(a=>a.source_url===cdn('sku-white'))
+  assert.deepEqual([black.attempts,white.attempts],[1,2],'check outage reuses the paid task; a changed product regenerates only that SKU')
+  assert.deepEqual(black.options.skuVariantIds.slice().sort(),[originalSkuRows[0].id,originalSkuRows[2].id].sort())
+  assert.deepEqual(white.options.skuVariantIds,[originalSkuRows[1].id])
+  assert.equal(submits-beforeSkuSubmits,11,'eight main/detail plus two SKU originals plus one rejected SKU retry')
+  const skuSubmissions=submissions.slice(beforeSkuSubmits).filter(s=>s.body.prompt.includes('对这张 SKU 原图做轻量编辑'))
+  assert.equal(skuSubmissions.length,3)
+  assert.ok(skuSubmissions.every(s=>s.body.image_urls.length===1&&[cdn('sku-mark'),cdn('sku-white')].includes(s.body.image_urls[0])))
+  assert.ok(skuSubmissions.every(s=>/不换款、不改色/.test(s.body.prompt)&&/不新增参数/.test(s.body.prompt)))
+  skuUploadFailures=3
+  const beforeSkuUpload=albumUploads
+  const uploadingSku=await run(skuSource)
+  assert.equal(uploadingSku.status,'queued',uploadingSku.message)
+  assert.match(uploadingSku.message,/稍后自动重试/)
+  assert.equal(albumUploads-beforeSkuUpload,8,'successful main/detail uploads survive a SKU upload timeout')
+  const appliedSku=await run(skuSource)
+  assert.equal(appliedSku.report.generatedImages,10)
+  assert.equal(appliedSku.report.generatedSkuImages,2)
+  assert.equal(appliedSku.report.imageBatch,skuJob.report.imageBatch)
+  assert.equal(albumUploads-beforeSkuUpload,10,'only unfinished SKU uploads are repeated')
+  publishOfferId='990003'
+  const skuPublished=await run(skuSource)
+  assert.equal(skuPublished.status,'published',skuPublished.message)
+  const finalVariants=(await db.query('SELECT source_variant_id,image_url FROM product_variants WHERE product_id=$1 ORDER BY position',[skuPublished.product_id])).rows
+  const map=appliedSku.report.skuImageMap
+  assert.deepEqual(finalVariants.map(v=>v.image_url),[map[cdn('sku-mark')],map[cdn('sku-white')],map[cdn('sku-mark')],null])
+  assert.notEqual(map[cdn('sku-mark')],map[cdn('sku-white')])
+  assert.equal((await api('POST',`/api/image-workshop/assets/${black.id}/revert`,{})).json().error,'NOT_MAIN_IMAGE')
+  const publicSku=(await api('GET',`/api/image-workshop/assets?ids=${black.id}`)).json().data[0]
+  assert.equal(publicSku.options.skuTextModel,undefined);assert.equal(publicSku.options.skuVariants,undefined)
+  assert.match(publicSku.label,/SKU 图微调/)
+  assert.ok(finalVariants.every((v,i)=>v.source_variant_id===originalSkuRows[i].id))
+  assert.deepEqual((await db.query('SELECT image_url FROM collected_product_variants WHERE collected_product_id=$1 ORDER BY position',[skuSource])).rows.map(r=>r.image_url),originalSkuRows.map(r=>r.image_url),'keep the collected originals for traceability')
+  assert.equal((await db.query("SELECT jsonb_array_length(detail_images) AS n FROM collected_products WHERE id=$1",[skuSource])).rows[0].n,3,'SKU assets cannot enter the detail gallery')
+  assert.equal(submits-beforeSkuSubmits,11,'publication reuses the completed SKU pictures')
+
+  // Enabling the switch does not add SKU tasks to a batch that started with it off.
+  const oldPolicy=await collect(connection.id),oldPolicyJob=await run(oldPolicy)
+  await setSkuRestyle(true)
+  assert.equal((await run(oldPolicy)).report.imageBatch,oldPolicyJob.report.imageBatch)
+  assert.equal((await db.query("SELECT count(*)::int AS n FROM image_assets WHERE collected_product_id=$1 AND operation='sku_restyle'",[oldPolicy])).rows[0].n,0)
+  await drain();await drain()
+
+  // A permanent consistency failure exhausts its own retries and stops the listing before any upload.
+  skuAlwaysMismatch=true
+  const mismatchedSource=await collect(connection.id),beforeMismatchUploads=albumUploads
+  await run(mismatchedSource)
+  for(let i=0;i<8;i++)await drain()
+  const mismatchJob=await run(mismatchedSource)
+  assert.equal(mismatchJob.status,'blocked')
+  assert.match(mismatchJob.message,/SKU 图微调未通过一致性校验.*已自动重试 3 次/)
+  assert.equal(albumUploads,beforeMismatchUploads)
+  assert.deepEqual((await db.query("SELECT status,attempts FROM image_assets WHERE collected_product_id=$1 AND operation='sku_restyle'",[mismatchedSource])).rows,[{status:'failed',attempts:4}])
+  assert.ok((await db.query("SELECT bool_and(status='completed' AND attempts=1) AS ok FROM image_assets WHERE collected_product_id=$1 AND operation<>'sku_restyle'",[mismatchedSource])).rows[0].ok)
+
+  const {verifySkuRestyle}=await import('../server/integrations/sku-image-restyle.js')
+  const validCheck={sameProduct:true,textAccurate:true,presentationChanged:true,reason:'一致'}
+  for(const field of ['sameProduct','textAccurate','presentationChanged']){
+    skuCheckOverride={...validCheck,[field]:false}
+    await assert.rejects(verifySkuRestyle(cdn('sku-validation'),'https://images.example.com/result.png','qwen3.8-flash'),(e:any)=>e.code==='SKU_IMAGE_MISMATCH')
+  }
+  skuCheckOverride={sameProduct:'yes'}
+  await assert.rejects(verifySkuRestyle(cdn('sku-validation'),'https://images.example.com/result.png','qwen3.8-flash'),(e:any)=>e.code==='SKU_IMAGE_CHECK_FAILED','malformed model replies cannot approve a SKU image')
+  skuCheckOverride=undefined
+
+  // Editing SKU identity during the album upload cannot apply a stale picture-to-variant mapping.
+  skuAlwaysMismatch=false
+  const editedSource=await collect(connection.id)
+  await run(editedSource)
+  for(let i=0;i<5;i++)await drain()
+  skuEditOnUpload=editedSource
+  const editedJob=await run(editedSource)
+  assert.equal(editedJob.status,'blocked')
+  assert.match(editedJob.message,/SKU 资料已变化/)
+  assert.equal((await db.query('SELECT main_image_url FROM collected_products WHERE id=$1',[editedSource])).rows[0].main_image_url,cdn('main-mark'),'applying all generated images rolls back on a changed SKU')
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM image_assets WHERE collected_product_id=$1 AND applied_to IS NOT NULL',[editedSource])).rows[0].n,0)
+
+  // No paid generation starts when more SKU originals exist than the supported limit.
+  const tooMany=await collect(connection.id),beforeLimitSubmits=submits
+  for(let i=1;i<=30;i++)await addVariant(tooMany,i,`款式${i}`,cdn(`sku-${i}`))
+  const limited=await run(tooMany)
+  assert.equal(limited.status,'blocked');assert.match(limited.message,/最多支持 30 张/)
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM image_assets WHERE collected_product_id=$1',[tooMany])).rows[0].n,0)
+  assert.equal(submits,beforeLimitSubmits)
+
+  console.log(JSON.stringify({ offKeepsBlocking: 'ok', generatesEight: 'ok', shopTemplates: 'ok', albumFailureStops: 'ok', albumCreatedOnce: 'ok', albumFoundByName: 'ok', albumRolloverRecovery: 'ok', retryReusesBatch: 'ok', publishedUnchecked: 'ok', skuAsCollected: 'ok', skuRestyle: 'ok', skuMapping: 'ok', skuConsistencyRetry: 'ok', skuUploadResume: 'ok', skuPolicySnapshot: 'ok', skuLimit: 'ok', heroCopy: 'ok', sourcePackage: 'ok', generationRetried: 'ok', retryContinuesListing: 'ok', uploadRetried: 'ok', ossSavedAgain: 'ok', creditsChecked: 'ok', creditsCharged: 'ok', autoResume: 'ok', livePlatformWrites: 0 }))
 } finally {
   globalThis.fetch = originalFetch
   Object.assign(OSS.prototype, originalOss)

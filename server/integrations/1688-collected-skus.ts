@@ -1,4 +1,5 @@
 import type { ReviewedVariant } from '../../shared/1688-skus.js'
+import { imageMap, displayImage } from './product-library-images.js'
 import { db } from '../db.js'
 
 type Json=Record<string,any>
@@ -33,7 +34,9 @@ export async function loadReviewedVariants(tenantId:string,productId:string):Pro
     LEFT JOIN collected_product_variants cv ON cv.id=pv.source_variant_id AND cv.tenant_id=pv.tenant_id
     LEFT JOIN collected_products cp ON cp.id=cv.collected_product_id AND cp.tenant_id=pv.tenant_id AND cp.product_id=pv.product_id
     WHERE pv.tenant_id=$1 AND pv.product_id=$2 ORDER BY pv.position`,[tenantId,productId])
-  return rows.map(({source_label,source_attributes,sku_props,...variant})=>{
+  const previews=await imageMap(rows.map(v=>v.image_url),tenantId)
+  return rows.map(({source_label,source_attributes,sku_props,...stored})=>{
+    const variant={...stored,image_url:stored.image_url?displayImage(stored.image_url,previews):null}
     if(!source_label||!sku_props)return variant
     const attributes={...variant.attributes}
     const recovered=collectedSkuAttributes({sku_props},{label:source_label,attributes:source_attributes})

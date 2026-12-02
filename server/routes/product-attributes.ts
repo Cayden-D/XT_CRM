@@ -10,8 +10,8 @@ import { measurementFields, measurementLabels, parseCsv, type MeasurementField }
 const tenant = (request: FastifyRequest) => request.authUser.tenantId
 const idParams = z.object({ id: z.string().uuid() })
 const positive = z.number().int().positive().max(2_000_000_000).nullable().optional()
-const measurementSchema = z.object({ revision: z.number().int().min(0), ...Object.fromEntries(measurementFields.map(field => [field, positive])) as Record<MeasurementField, typeof positive> }).strict()
-const attributeSchema = z.object({
+export const measurementSchema = z.object({ revision: z.number().int().min(0), ...Object.fromEntries(measurementFields.map(field => [field, positive])) as Record<MeasurementField, typeof positive> }).strict()
+export const attributeSchema = z.object({
   defId: z.string().uuid().nullable().optional(),
   label: z.string().trim().min(1, '属性名称不能为空').max(60),
   value: z.string().trim().min(1, '属性内容不能为空').max(1000),
@@ -40,7 +40,7 @@ async function checkProduct(client: Pick<PoolClient, 'query'>, tenantId: string,
   if (!row) throw new AttributeError('产品不存在。', 404, 'NOT_FOUND')
 }
 
-async function writeMeasurement(client: Pick<PoolClient, 'query'>, tenantId: string, productId: string, actor: string, values: Partial<Record<MeasurementField, number | null>>, expected: number | null) {
+export async function writeMeasurement(client: Pick<PoolClient, 'query'>, tenantId: string, productId: string, actor: string, values: Partial<Record<MeasurementField, number | null>>, expected: number | null) {
   const current = (await client.query('SELECT id,revision FROM product_measurements WHERE product_id=$1 AND variant_id IS NULL', [productId])).rows[0]
   if (expected != null && (current?.revision ?? 0) !== expected) throw new AttributeError('尺寸数据已被他人修改，请刷新后重试。', 409, 'CONFLICT')
   const fields = measurementFields.filter(field => field in values)
@@ -51,7 +51,7 @@ async function writeMeasurement(client: Pick<PoolClient, 'query'>, tenantId: str
   }
 }
 
-async function replaceAttributes(client: Pick<PoolClient, 'query'>, tenantId: string, productId: string, actor: string, attributes: z.infer<typeof attributeSchema>[]) {
+export async function replaceAttributes(client: Pick<PoolClient, 'query'>, tenantId: string, productId: string, actor: string, attributes: z.infer<typeof attributeSchema>[]) {
   const seen = new Set<string>()
   for (const a of attributes) { const key = a.label.toLowerCase(); if (seen.has(key)) throw new AttributeError(`属性“${a.label}”重复了。`); seen.add(key) }
   await client.query('DELETE FROM product_attributes WHERE product_id=$1 AND tenant_id=$2', [productId, tenantId])

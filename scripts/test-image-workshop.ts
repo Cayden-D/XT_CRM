@@ -104,6 +104,7 @@ try {
   const initial = (await call('GET', '/settings')).json()
   assert.deepEqual([initial.data.auto_replace, initial.data.revision, initial.services.apimart], [false, 0, true])
   assert.equal(initial.data.hero_reference_frame, undefined)
+  assert.equal(initial.data.auto_restyle_sku, false)
   assert.equal((await call('PUT', '/settings', { autoReplace: true, suiteModel: 'gpt-image-2.5-flare', suiteQuality: 'medium', revision: 0 })).statusCode, 400)
   assert.equal((await call('PUT', '/settings', { autoReplace: false, suiteModel: 'gpt-image-2.5-flare', suiteQuality: 'medium', revision: 0 }, token(tenant, ['collection:read']))).statusCode, 403)
 
@@ -541,6 +542,20 @@ try {
   assert.deepEqual(prompts[0].options.heroShopCopy, { origin: '浙江义乌', notes: ['支持定制'] })
   assert.doesNotMatch(prompts[1].prompt, /浙江义乌|支持定制/)
   assert.equal((await call('PUT', copyPath, { revision: 3, origin: null, notes: [] })).json().data.heroOrigin, null)
+
+  // SKU restyling follows the settings permission, consent, revision and tenant boundaries.
+  const skuSettings=(await call('GET','/settings')).json().data
+  const skuInput={autoReplace:true,autoRestyleSku:true,revision:skuSettings.revision}
+  assert.equal((await call('PUT','/settings',skuInput,token(tenant,['collection:read']))).statusCode,403)
+  assert.equal((await call('PUT','/settings',skuInput)).statusCode,400,'extra paid SKU work requires explicit confirmation')
+  const enabledSku=await call('PUT','/settings',{...skuInput,confirmed:true})
+  assert.equal(enabledSku.statusCode,200,enabledSku.body)
+  assert.equal(enabledSku.json().data.auto_restyle_sku,true)
+  assert.equal((await call('PUT','/settings',{...skuInput,confirmed:true})).statusCode,409,'stale revisions cannot overwrite SKU configuration')
+  const noMaster=await call('PUT','/settings',{autoReplace:false,revision:enabledSku.json().data.revision})
+  assert.equal(noMaster.statusCode,200,noMaster.body)
+  assert.equal(noMaster.json().data.auto_restyle_sku,true,'older clients and the master switch preserve the SKU preference')
+  assert.equal((await call('GET','/settings',undefined,token(tenants[1]))).json().data.auto_restyle_sku,false)
 
   console.log(JSON.stringify({ settings: 'ok', productImages: 'ok', screeningCache: 'ok', rightsGuard: 'ok', gptImageEdit: 'ok', multipartUpload: 'ok', heroBadges: 'ok', heroTextBrand: 'ok', heroReferenceFrame: 'ok', resize: 'ok', upload: 'ok', suite: 'ok', retry: 'ok', replacements: 'ok', agentSwitch: 'ok', albumApply: 'ok', undo: 'ok', uploadSafety: 'ok', isolation: 'ok' }))
 } finally {

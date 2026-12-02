@@ -8,23 +8,25 @@ import { createDraftFromProduct } from './1688-drafts.js'
 import { saveCollectedPackage } from './product-attributes.js'
 import { requireListingCredits, teamOf } from './teams.js'
 import { ownBrandNames } from './brands.js'
-import { DETAIL_TYPES, LISTING_MAIN_TYPES, SUITE_COPY_VERSION, heroCopy, productFacts, suiteDesign, type GeneratedType } from './image-workshop.js'
+import { skuRestylePrompt, SKU_RESTYLE_VERSION } from './sku-image-restyle.js'
+import { DETAIL_TYPES, LISTING_MAIN_TYPES, SUITE_COPY_VERSION, heroCopy, productFacts, suiteDesign, sourceUrl, type GeneratedType } from './image-workshop.js'
 import { defaultBrand } from './brands.js'
 import { heroDesignForShop } from './shop-hero-templates.js'
 import { CUSTOM_HERO_FRAME } from './hero-reference-frame.js'
 import { ensureAlbum, ensurePhoto, rehostToAlbum, retryableUpload } from './image-album.js'
 import { apimartConfigured } from '../llm/apimart-image.js'
 
-// With AI image processing on, every listing gets new pictures: six main pictures and three detail pictures are generated
+// With AI image processing on, every listing gets new pictures: five main pictures and three detail pictures are generated
 // from the collected ones, put into the shop album and the product, and published without screening (the owner's choice).
-// SKU pictures stay as collected. A failure stops the job with its reason; nothing falls back to the originals.
+// SKU pictures can optionally be restyled, with their original-to-variant mapping retained. A failure stops the job with its reason; nothing falls back to the originals.
 // The wait outlasts the image worker's own retries (generation up to 20 min, saving again for up to 60 min).
 const IMAGE_WAIT_MS=90*60_000,MAX_AUTO_RESUMES=3,IMAGE_POLL_SECONDS=45,MAX_SKU_PICTURES=30,MAX_UPLOAD_ROUNDS=4,MAX_STORAGE_REVIVALS=3
+type AutoImageSettings = { suite_model: string; suite_quality: string; auto_restyle_sku: boolean }
 const GENERATED:GeneratedType[]=[...LISTING_MAIN_TYPES,...DETAIL_TYPES]
 type ImageStep={kind:'wait';message:string}|{kind:'block';message:string}|{kind:'applied';count:number}
 const autoImages=async(tenantId:string)=>{
-  const row=(await db.query('SELECT auto_replace,suite_model,suite_quality FROM image_workshop_settings WHERE tenant_id=$1',[tenantId])).rows[0]
-  return row?.auto_replace&&apimartConfigured()?row as {suite_model:string;suite_quality:string}:null
+  const row=(await db.query('SELECT auto_replace,auto_restyle_sku,suite_model,suite_quality FROM image_workshop_settings WHERE tenant_id=$1',[tenantId])).rows[0]
+  return row?.auto_replace&&apimartConfigured()?row as AutoImageSettings:null
 }
 import { collectedSkuAttributes } from './1688-collected-skus.js'
 import { runAgentDraft } from '../routes/1688-agent.js'
@@ -110,26 +112,48 @@ async function defer(job:QueueJob,message:string,report:Json,seconds=IMAGE_POLL_
   await db.query("UPDATE integration_1688_collection_queue_jobs SET status='queued',phase='screening',attempts=0,available_at=now()+($3::int*interval '1 second'),message=$4,report=$5::jsonb,worker_id=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 AND worker_id=$2 AND status='processing'",[job.id,job.worker_id,seconds,message,JSON.stringify(report)])
 }
 
+function skuImageGroups(variants:Json[]){
+  const groups=new Map<string,{url:string;ids:string[];labels:string[];variants:Json[]}>()
+  for(const variant of variants){
+    if(!variant.image_url)continue
+    const url=sourceUrl(variant.image_url)
+    const group=groups.get(url)??{url,ids:[],labels:[],variants:[]}
+    group.ids.push(variant.id);group.labels.push(variant.label);group.variants.push({id:variant.id,label:variant.label,attributes:variant.attributes});groups.set(url,group)
+  }
+  if(groups.size>MAX_SKU_PICTURES)throw new IntegrationError('SKU_IMAGE_LIMIT',`SKU 图微调每件商品最多支持 ${MAX_SKU_PICTURES} 张不同原图，请减少图片后重新入队。`,400)
+  return [...groups.values()]
+}
+
+function skuPlanMatches(variants:Json[],assets:Json[],expected:number){
+  const groups=skuImageGroups(variants)
+  const signature=(list:Json[])=>JSON.stringify([...list].sort((a,b)=>a.id.localeCompare(b.id)))
+  return groups.length===expected&&assets.length===expected&&groups.every(group=>{
+    const asset=assets.find(a=>a.source_url===group.url)
+    return asset&&signature(group.variants)===signature(asset.options.skuVariants??[])
+  })
+}
+
 /** Generates the listing's pictures (or reuses an unfinished batch), then puts them into the album and the product. */
-async function generateListingImages(job:QueueJob,source:Json,actor:Json,settings:{suite_model:string;suite_quality:string}|null,state:Json):Promise<ImageStep>{
+async function generateListingImages(job:QueueJob,source:Json,variants:Json[],actor:Json,settings:({ suite_model: string } & AutoImageSettings)|null,state:Json):Promise<ImageStep>{
   const resumeUpload=state.resumeAlbumUpload===true
   const design=state.imageBatch||resumeUpload?null:await heroDesignForShop(job.tenant_id,job.connection_id)
   const frame=design?.frame
   const brand=state.imageBatch||resumeUpload?null:await defaultBrand(job.tenant_id,job.connection_id)
   const storageFailure=`status='failed' AND task_id IS NOT NULL AND
-    (error LIKE '图片保存到 OSS 失败%' OR error LIKE '无法读取已保存的图片%' OR error LIKE '生成图片下载失败%')`
+    (error LIKE '图片保存到 OSS 失败%' OR error LIKE '无法读取已保存的图片%' OR error LIKE '生成图片下载失败%' OR error LIKE 'SKU 图一致性校验暂未完成%')`
   if(!state.imageBatch){
     // A new queue attempt may reuse its images only for the same shop and template revision.
     const key=frame?.mode===CUSTOM_HERO_FRAME?frame.key:null
     const reusable=(await db.query(`SELECT batch_id FROM image_assets WHERE collected_product_id=$1 AND tenant_id=$2
       AND options->>'unchecked'='true' AND options->>'listingConnectionId'=$5 AND ($13::boolean OR options->>'suiteCopyVersion'=$11) AND applied_to IS NULL
-      GROUP BY batch_id HAVING count(*)=$3 AND count(DISTINCT operation) FILTER (WHERE operation=ANY($4))=$3
+      GROUP BY batch_id HAVING count(*) FILTER (WHERE operation=ANY($4))=$3 AND count(DISTINCT operation) FILTER (WHERE operation=ANY($4))=$3
+        AND ($13::boolean OR bool_or(operation='suite_hero' AND coalesce((options->>'skuRestyleEnabled')::boolean,false)=$14))
         AND bool_and(status<>'failed' OR (${storageFailure}))
         AND ($13::boolean OR (bool_or(operation='suite_hero' AND options->>'heroFrame' IS NOT DISTINCT FROM $6 AND options->>'heroFrameKey' IS NOT DISTINCT FROM $7
           AND options->'heroShopCopy' IS NOT DISTINCT FROM $12::jsonb)
         AND bool_or(operation='suite_selling' AND options#>>'{brand,id}' IS NOT DISTINCT FROM $8 AND options#>>'{brand,name}' IS NOT DISTINCT FROM $9
           AND options#>>'{brand,connectionId}' IS NOT DISTINCT FROM $10)))
-      ORDER BY max(created_at) DESC LIMIT 1`,[source.id,job.tenant_id,GENERATED.length,GENERATED,job.connection_id,frame?.mode??null,key,brand?.id??null,brand?.name??null,brand?.connection_id??null,SUITE_COPY_VERSION,design?.copy?JSON.stringify(design.copy):null,resumeUpload])).rows[0]
+      ORDER BY max(created_at) DESC LIMIT 1`,[source.id,job.tenant_id,GENERATED.length,GENERATED,job.connection_id,frame?.mode??null,key,brand?.id??null,brand?.name??null,brand?.connection_id??null,SUITE_COPY_VERSION,design?.copy?JSON.stringify(design.copy):null,resumeUpload,settings?.auto_restyle_sku??false])).rows[0]
     if(reusable)state.imageBatch=reusable.batch_id
   }
   const batchScope=`batch_id=$1 AND tenant_id=$2 AND collected_product_id=$3 AND options->>'listingConnectionId'=$4 AND options->>'unchecked'='true'`
@@ -150,19 +174,38 @@ async function generateListingImages(job:QueueJob,source:Json,actor:Json,setting
     facts.heroReferenceFrame=frame
     facts.shopCopy=design?.copy
     facts.heroCopy=await heroCopy(facts,(await teamOf(job.tenant_id,actor.id)).textModel)
-    for(const type of GENERATED){
-      const { prompt, options } = suiteDesign(type,facts,brand)
-      await db.query(`INSERT INTO image_assets(tenant_id,collected_product_id,batch_id,operation,provider,model,reference_urls,options,prompt,trigger,created_by)
-        VALUES($1,$2,$3,$4,'apimart',$5,$6,$7,$8,'agent',$9)`,[job.tenant_id,source.id,batch,type,settings.suite_model,JSON.stringify(refs),
-        JSON.stringify({size:type.startsWith('detail_')?'3:4':'1:1',resolution:'1k',quality:settings.suite_quality,unchecked:true,listingConnectionId:job.connection_id,...options}),prompt,actor.id])
-    }
+    const skuGroups=settings.auto_restyle_sku?skuImageGroups(variants):[]
+    const team=await teamOf(job.tenant_id,actor.id)
+    const client=await db.connect()
+    try{
+      await client.query('BEGIN')
+      for(const type of GENERATED){
+        const { prompt, options } = suiteDesign(type,facts,brand)
+        await client.query(`INSERT INTO image_assets(tenant_id,collected_product_id,batch_id,operation,provider,model,reference_urls,options,prompt,trigger,created_by)
+          VALUES($1,$2,$3,$4,'apimart',$5,$6,$7,$8,'agent',$9)`,[job.tenant_id,source.id,batch,type,settings.suite_model,JSON.stringify(refs),
+          JSON.stringify({size:type.startsWith('detail_')?'3:4':'1:1',quality:settings.suite_quality,resolution:'1k',unchecked:true,listingConnectionId:job.connection_id,...options,
+            ...(type==='suite_hero'?{skuRestyleEnabled:settings.auto_restyle_sku,skuRestyleCount:skuGroups.length}: {})}),prompt,actor.id])
+      }
+      for(const group of skuGroups)await client.query(`INSERT INTO image_assets(tenant_id,collected_product_id,batch_id,operation,provider,model,source_url,reference_urls,options,prompt,trigger,created_by)
+        VALUES($1,$2,$3,'sku_restyle','apimart',$4,$5,$6,$7,$8,'agent',$9)`,[job.tenant_id,source.id,batch,settings.suite_model,group.url,JSON.stringify([group.url]),
+        JSON.stringify({size:'1:1',quality:settings.suite_quality,resolution:'1k',unchecked:true,listingConnectionId:job.connection_id,skuVariantIds:group.ids,skuLabels:group.labels,skuVariants:group.variants,skuRestyleVersion:SKU_RESTYLE_VERSION,suiteCopyVersion:SUITE_COPY_VERSION,skuTextModel:team.textModel}),skuRestylePrompt(group.labels),actor.id])
+      await client.query('COMMIT')
+    }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
     state.imageBatch=batch
-    return {kind:'wait',message:`正在用 AI 生成 ${LISTING_MAIN_TYPES.length} 张主图和 ${DETAIL_TYPES.length} 张详情图，完成后自动上传店铺相册并上架。`}
+    return {kind:'wait',message:`正在用 AI 生成 ${LISTING_MAIN_TYPES.length} 张主图和 ${DETAIL_TYPES.length} 张详情图${skuGroups.length?`，并微调 ${skuGroups.length} 张 SKU 图（含商品一致性校验）`:''}，完成后自动上传店铺相册并上架。`}
   }
   const rows=(await db.query(`SELECT * FROM image_assets WHERE ${batchScope}`,batchParams)).rows
-  const ordered=GENERATED.map(type=>rows.find(r=>r.operation===type)).filter(Boolean) as Json[]
+  const mainAssets=GENERATED.map(type=>rows.find(r=>r.operation===type)).filter(Boolean) as Json[]
+  const hero=mainAssets.find(a=>a.operation==='suite_hero')
+  const restyleSku=hero?.options.skuRestyleEnabled===true
+  const skuAssets=rows.filter(r=>r.operation==='sku_restyle').sort((a,b)=>a.source_url.localeCompare(b.source_url))
+  if(restyleSku){
+    if(!skuPlanMatches(variants,skuAssets,Number(hero?.options.skuRestyleCount)))return {kind:'block',message:'AI 生图失败：SKU 原图或规格对应关系已变化，请核对后重新生成。'}
+  }else if(skuAssets.length)return {kind:'block',message:'AI 生图失败：SKU 图片批次配置不一致，请核对后重新生成。'}
+  const ordered=[...mainAssets,...skuAssets]
+
   const failed=ordered.find(r=>r.status==='failed')
-  if(failed||ordered.length<GENERATED.length)return {kind:'block',message:`AI 生图失败：${String(failed?.error||'部分图片缺失').replace(/[。.]+$/,'')}。请在采集商品的「商品图片」里重试后重新入队。`}
+  if(failed||mainAssets.length<GENERATED.length)return {kind:'block',message:`AI 生图失败：${String(failed?.error||'部分图片缺失').replace(/[。.]+$/,'')}。请在采集商品的「商品图片」里重试后重新入队。`}
   const done=ordered.filter(r=>r.status==='completed').length
   if(done<ordered.length){
     // Finished at the provider but not yet saved: say why, so a stuck save is not mistaken for slow generation.
@@ -191,18 +234,26 @@ async function generateListingImages(job:QueueJob,source:Json,actor:Json,setting
     if(rounds>=MAX_UPLOAD_ROUNDS)return {kind:'block',message:`AI 新图上传店铺相册 ${rounds} 轮仍未成功（已上传 ${urls.length}/${ordered.length} 张）：${reason}。请稍后重新入队。`}
     return {kind:'wait',message:`有图片上传店铺相册未确认（已上传 ${urls.length}/${ordered.length} 张）：${reason}。稍后自动重试第 ${rounds+1} 轮并继续上架。`}
   }
-  const mains=urls.slice(0,LISTING_MAIN_TYPES.length),details=urls.slice(LISTING_MAIN_TYPES.length)
+  const mains=urls.slice(0,LISTING_MAIN_TYPES.length),details=urls.slice(LISTING_MAIN_TYPES.length,GENERATED.length)
   const client=await db.connect()
   try{
     await client.query('BEGIN')
-    const updated=(await client.query('UPDATE collected_products SET main_image_url=$2,gallery_images=$3,detail_images=$4,updated_at=now() WHERE id=$1 AND tenant_id=$5 AND product_id IS NULL RETURNING updated_at',[source.id,mains[0],JSON.stringify(mains),JSON.stringify(details),job.tenant_id])).rows[0]
-    if(!updated)throw new IntegrationError('QUEUE_SOURCE_CHANGED','采集商品已转正式产品，生成的图片未替换。',409)
-    await client.query('UPDATE integration_1688_collection_queue_jobs SET source_updated_at=$2 WHERE id=$1',[job.id,updated.updated_at])
+    const updated=(await client.query('UPDATE collected_products SET main_image_url=$2,gallery_images=$3,detail_images=$4,updated_at=now() WHERE id=$1 AND tenant_id=$5 AND product_id IS NULL AND updated_at=(SELECT source_updated_at FROM integration_1688_collection_queue_jobs WHERE id=$6 AND worker_id=$7 AND status=\'processing\') RETURNING updated_at',[source.id,mains[0],JSON.stringify(mains),JSON.stringify(details),job.tenant_id,job.id,job.worker_id])).rows[0]
+    if(!updated)throw new IntegrationError('QUEUE_SOURCE_CHANGED','采集商品已变化或已转正式产品，生成的图片未替换。',409)
+    if(restyleSku){
+      const current=(await client.query('SELECT id,label,attributes,image_url FROM collected_product_variants WHERE collected_product_id=$1 AND tenant_id=$2 FOR SHARE',[source.id,job.tenant_id])).rows
+      if(!skuPlanMatches(current,skuAssets,skuAssets.length))throw new IntegrationError('QUEUE_SOURCE_CHANGED','SKU 资料已变化，微调图片未应用，请核对后重新生成。',409)
+    }
+    await client.query('UPDATE integration_1688_collection_queue_jobs j SET source_updated_at=p.updated_at FROM collected_products p WHERE j.id=$1 AND p.id=j.collected_product_id',[job.id])
     for(const [i,asset] of ordered.entries())await client.query('UPDATE image_assets SET applied_to=$2,applied_at=now(),updated_at=now() WHERE id=$1',[asset.id,JSON.stringify(i<mains.length
-      ?{collectedProductId:source.id,index:i,placement:'replace',previousUrl:null,productId:null}:{collectedProductId:source.id,index:i-mains.length,placement:'detail',previousUrl:null,productId:null})])
-    await client.query("INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,after_data,request_id)VALUES($1,$2,'image.generated.listing','collected_product',$3,$4,$5)",[job.tenant_id,actor.id,source.id,JSON.stringify({batch:state.imageBatch,main:mains.length,details:details.length,unchecked:true}),job.id])
+      ?{collectedProductId:source.id,index:i,placement:'replace',previousUrl:null,productId:null}:i<GENERATED.length?{collectedProductId:source.id,index:i-mains.length,placement:'detail',previousUrl:null,productId:null}
+      :{collectedProductId:source.id,index:i-GENERATED.length,placement:'sku',variantIds:asset.options.skuVariantIds,previousUrl:asset.source_url,productId:null})])
+    await client.query("INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,after_data,request_id)VALUES($1,$2,'image.generated.listing','collected_product',$3,$4,$5)",[job.tenant_id,actor.id,source.id,JSON.stringify({batch:state.imageBatch,main:mains.length,details:details.length,sku:skuAssets.length,unchecked:true}),job.id])
     await client.query('COMMIT')
   }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
+  state.skuRestyleEnabled=restyleSku
+  state.generatedSkuImages=skuAssets.length
+  state.skuImageMap=Object.fromEntries(skuAssets.map((asset,i)=>[asset.source_url,urls[GENERATED.length+i]]))
   return {kind:'applied',count:urls.length}
 }
 
@@ -226,15 +277,20 @@ async function processJob(job:QueueJob){
   if((auto||previous.imageBatch||previous.resumeAlbumUpload)&&!previous.generatedImages){
     const state:Json={sourceTitle:source.title,sourceCategoryId:source.source_category_id,imageBatch:previous.imageBatch,resumeAlbumUpload:previous.resumeAlbumUpload,uploadRounds:previous.uploadRounds,storageRevivals:previous.storageRevivals,imageWaitSince:previous.imageWaitSince||new Date().toISOString()}
     if(Date.now()-Date.parse(state.imageWaitSince)>IMAGE_WAIT_MS){await finish(job,'blocked',`AI 生图等待超时（${IMAGE_WAIT_MS/60_000} 分钟），请在采集商品的「商品图片」里查看后重新入队。`,state);return}
-    const step=await generateListingImages(job,source,actor,auto,state)
+    const step=await generateListingImages(job,source,variants,actor,auto,state)
     if(step.kind==='block'){await finish(job,'blocked',step.message,state);return}
     if(step.kind==='wait'){await defer(job,step.message,state);return}
     await defer(job,`已生成并上传 ${step.count} 张 AI 新图，继续上架。`,{...state,generatedImages:step.count},1)
     return
   }
-  if(auto){
-    // Published as generated, without screening; SKU pictures as collected.
-    report={images:[],imagesUnchecked:true,generatedImages:previous.generatedImages,imageBatch:previous.imageBatch,sourceTitle:source.title,sourceCategoryId:source.source_category_id}
+  const restyledSku=previous.skuRestyleEnabled===true
+  const skuImageMap=previous.skuImageMap??{}
+  if(restyledSku&&variants.some(v=>v.image_url&&!skuImageMap[sourceUrl(v.image_url)])){
+    await finish(job,'blocked','AI 生图失败：微调后的 SKU 图片对应关系缺失，请核对后重新入队。',previous);return
+  }
+  if(auto||restyledSku){
+    // Generated SKU images have passed a separate original/result consistency check.
+    report={images:[],imagesUnchecked:true,generatedImages:previous.generatedImages,imageBatch:previous.imageBatch,skuRestyleEnabled:restyledSku,generatedSkuImages:previous.generatedSkuImages,skuImageMap,sourceTitle:source.title,sourceCategoryId:source.source_category_id}
   }else{
     const findings=await inspectPublishingImages(images.sample.images,await ownBrandNames(job.tenant_id,job.connection_id))
     const {skuImageSample}=images.sample
@@ -266,7 +322,10 @@ async function processJob(job:QueueJob){
   // SKU pictures go into the shop's album first (the platform shows only its own album's pictures on sale values).
   const rehosted=new Map<string,string>()
   const skuPictures=[...new Set(variants.map(v=>variantImage(v.image_url)).filter((u):u is string=>Boolean(u)))]
-  if(skuPictures.length){
+  if(restyledSku){
+    for(const url of skuPictures)rehosted.set(url,skuImageMap[sourceUrl(url)])
+    report.skuPictures={uploaded:rehosted.size,failed:0,restyled:true}
+  }else if(skuPictures.length){
     const ctx={tenantId:job.tenant_id,actorId:actor.id,requestId:job.id}
     let failed=0
     try{
@@ -346,7 +405,7 @@ export async function resumeImageBlockedJobs(tenantId?:string){
       AND NOT EXISTS(SELECT 1 FROM image_assets a WHERE a.batch_id=(j.report->>'imageBatch')::uuid AND a.status IN ('pending','processing'))
       AND (NOT EXISTS(SELECT 1 FROM image_assets a WHERE a.batch_id=(j.report->>'imageBatch')::uuid AND a.status<>'completed')
         OR EXISTS(SELECT 1 FROM image_assets a WHERE a.batch_id=(j.report->>'imageBatch')::uuid AND a.status='failed' AND a.task_id IS NOT NULL
-          AND (a.error LIKE '图片保存到 OSS 失败%' OR a.error LIKE '无法读取已保存的图片%' OR a.error LIKE '生成图片下载失败%')))
+          AND (a.error LIKE '图片保存到 OSS 失败%' OR a.error LIKE '无法读取已保存的图片%' OR a.error LIKE '生成图片下载失败%' OR a.error LIKE 'SKU 图一致性校验暂未完成%')))
     RETURNING j.collected_product_id`,[tenantId??null,MAX_AUTO_RESUMES])).rows
   if(rows.length)await db.query("UPDATE collected_products SET processing_status='ai_processing' WHERE id=ANY($1::uuid[])",[rows.map(r=>r.collected_product_id)])
   return rows.length

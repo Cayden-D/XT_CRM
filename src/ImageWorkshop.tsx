@@ -63,8 +63,8 @@ function AssetCard({asset, onChange, onRemove, onEdit, canApply, onApplied}:{ass
     <div className="iw-asset-body">
       {asset.product_title && <p className="iw-asset-title" title={asset.product_title}>{asset.product_title}</p>}
       {asset.status === 'completed' && asset.risky && <p className="iw-asset-risk"><ShieldAlert size={12}/>{asset.findings?.reason || '复检未完成'}，请核对后再使用</p>}
-      {asset.width && <small>{asset.width}×{asset.height}{asset.model ? ` · ${asset.model}` : ''}</small>}
-      {asset.applied_to ? <p className="iw-asset-applied"><Check size={12}/>{asset.applied_to.placement === 'replace' ? `已替换主图 ${asset.applied_to.index + 1}` : asset.applied_to.placement === 'detail' ? `已用作详情图 ${asset.applied_to.index + 1}` : `已追加为主图 ${asset.applied_to.index + 1}`}</p>
+      {asset.width && <small>{asset.width}×{asset.height}</small>}
+      {asset.applied_to ? <p className="iw-asset-applied"><Check size={12}/>{asset.applied_to.placement === 'sku' ? '已用于对应 SKU' : asset.applied_to.placement === 'replace' ? `已替换主图 ${asset.applied_to.index + 1}` : asset.applied_to.placement === 'detail' ? `已用作详情图 ${asset.applied_to.index + 1}` : `已追加为主图 ${asset.applied_to.index + 1}`}</p>
         : asset.photo_status === 'uploaded' ? <p className="iw-asset-applied"><Check size={12}/>已上传店铺相册</p>
         : asset.photo_status === 'unknown' ? <p className="iw-asset-risk"><AlertCircle size={12}/>相册上传结果待核对</p> : null}
       {note && <p className="iw-asset-applied">{note}</p>}
@@ -72,7 +72,7 @@ function AssetCard({asset, onChange, onRemove, onEdit, canApply, onApplied}:{ass
       <div className="iw-asset-actions">
         {asset.status === 'completed' && <button title="下载" aria-label="下载" disabled={busy} onClick={() => void run(() => downloadAsset(asset))}><Download size={14}/></button>}
         {asset.status === 'completed' && canApply && !asset.risky && asset.photo_status !== 'unknown' && <button title="上传相册并替换主图" aria-label="上传相册并替换主图" className="iw-apply-btn" disabled={busy} onClick={() => setApplying(true)}><ImageUp size={14}/>替换主图</button>}
-        {asset.applied_to && <button title="撤销替换，恢复原主图" aria-label="撤销替换" disabled={busy} onClick={() => { if (window.confirm('撤销替换，恢复原来的主图？')) void run(async () => { onChange((await revertAsset(asset.id)).data); setNote('已恢复原主图'); onApplied?.() }) }}><Undo2 size={14}/></button>}
+        {asset.applied_to && asset.applied_to.placement !== 'sku' && <button title="撤销替换，恢复原主图" aria-label="撤销替换" disabled={busy} onClick={() => { if (window.confirm('撤销替换，恢复原来的主图？')) void run(async () => { onChange((await revertAsset(asset.id)).data); setNote('已恢复原主图'); onApplied?.() }) }}><Undo2 size={14}/></button>}
         {asset.status === 'completed' && onEdit && <button title="继续编辑" aria-label="继续编辑" disabled={busy} onClick={() => onEdit(asset)}><Pencil size={14}/></button>}
         {asset.status === 'failed' && asset.provider !== 'local' && <button title="重试" aria-label="重试" disabled={busy} onClick={() => void run(async () => onChange((await retryAsset(asset.id)).data))}><RotateCcw size={14}/></button>}
         {!busyStatus(asset) && <button title="删除" aria-label="删除" disabled={busy} onClick={() => { if (window.confirm('删除这张图片？')) void run(async () => { await deleteAsset(asset.id); onRemove(asset.id) }) }}><Trash2 size={14}/></button>}
@@ -306,31 +306,53 @@ export function ProductImagesPanel({productId, title, user}:{productId:string;ti
 
 /** 设置 → 自动上架: the agent switch that replaces flagged main pictures of newly collected products. */
 export function ImageAutomationSettings({editable}:{editable:boolean}) {
-  const [settings, setSettings] = useState<ImageSettings|null>(null), [services, setServices] = useState<ImageServices|null>(null), [busy, setBusy] = useState(false), [error, setError] = useState(''), [confirming, setConfirming] = useState(false), [agreed, setAgreed] = useState(false)
+  const [settings, setSettings] = useState<ImageSettings|null>(null), [services, setServices] = useState<ImageServices|null>(null), [busy, setBusy] = useState(false), [error, setError] = useState(''), [confirming, setConfirming] = useState<'images'|'sku'|null>(null), [agreed, setAgreed] = useState(false)
+  const confirmation = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (!confirming) return
+    const previous = document.activeElement as HTMLElement | null
+    const dialog = confirmation.current
+    dialog?.querySelector<HTMLButtonElement>('button')?.focus()
+    const key = (e:KeyboardEvent) => {
+      if (e.key === 'Escape') { e.preventDefault(); setConfirming(null) }
+      if (e.key !== 'Tab') return
+      const fields = [...dialog?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled)') ?? []]
+      if (e.shiftKey && document.activeElement === fields[0]) { e.preventDefault(); fields.at(-1)?.focus() }
+      else if (!e.shiftKey && document.activeElement === fields.at(-1)) { e.preventDefault(); fields[0]?.focus() }
+    }
+    document.addEventListener('keydown', key)
+    return () => { document.removeEventListener('keydown', key); previous?.focus() }
+  }, [confirming])
   useEffect(() => { getImageSettings().then(r => { setSettings(r.data); setServices(r.services) }).catch(cause => setError(message(cause))) }, [])
-  async function save(next:Partial<{autoReplace:boolean;suiteModel:string;suiteQuality:string;heroBadges:string[]}>, confirmed?:boolean) {
+  async function save(next:Partial<{autoReplace:boolean;autoRestyleSku:boolean;suiteModel:string;suiteQuality:string;heroBadges:string[]}>, confirmed?:boolean) {
     if (!settings) return
     setBusy(true); setError('')
-    try { setSettings((await saveImageSettings({ autoReplace:settings.auto_replace, suiteModel:settings.suite_model, suiteQuality:settings.suite_quality, ...next, revision:settings.revision, confirmed })).data); setConfirming(false); setAgreed(false) }
+    try { setSettings((await saveImageSettings({ autoReplace:settings.auto_replace, suiteModel:settings.suite_model, suiteQuality:settings.suite_quality, autoRestyleSku:settings.auto_restyle_sku ?? false, ...next, revision:settings.revision, confirmed })).data); setConfirming(null); setAgreed(false) }
     catch (cause) { setError(message(cause)) } finally { setBusy(false) }
   }
   return <section className="iw-settings">
     <h3><Wand2 size={18}/>AI 图片自动处理</h3>
-    <Note>开启后，进入<b>采集自动上架</b>的商品<b>不再检查原图</b>：直接以原图为参考，用团队的 GPT-Image 模型生成 5 张主图（依次为 1688 首图、卖点、场景、规格尺寸、白底）和 3 张详情图（主海报、产品优势、产品特点），<b>生成图也不做水印/Logo 复检</b>，自动上传店铺相册后用于上架；SKU 图保持原样。生成失败时任务停下并写明原因。未进入自动上架队列的商品仍按原方式检查主图，并为带他人标识的位置生成替代图。</Note>
+    <Note>开启后，进入<b>采集自动上架</b>的商品<b>不再检查原图</b>：直接以原图为参考，生成 5 张主图（依次为 1688 首图、卖点、场景、规格尺寸、白底）和 3 张详情图（主海报、产品优势、产品特点），<b>生成图也不做水印/Logo 复检</b>，自动上传店铺相册后用于上架；可另行开启下方的 SKU 图微调。生图失败会自动重试，仍失败时任务停下并写明原因。未进入自动上架队列的商品仍按原方式检查主图，并为带他人标识的位置生成替代图。</Note>
     {settings && <div className="iw-settings-grid">
-      <label className="agent-switch"><input type="checkbox" role="switch" checked={settings.auto_replace} disabled={!editable || busy || (!settings.auto_replace && services?.apimart === false)} onChange={e => { if (e.target.checked) setConfirming(true); else void save({ autoReplace:false }) }}/><span>{settings.auto_replace ? '已开启' : '已关闭'}</span></label>
+      <label className="agent-switch"><input type="checkbox" role="switch" aria-label="AI 图片自动处理" checked={settings.auto_replace} disabled={!editable || busy || (!settings.auto_replace && services?.apimart === false)} onChange={e => { if (e.target.checked) { setAgreed(false); setConfirming('images') } else void save({ autoReplace:false }) }}/><span>{settings.auto_replace ? '已开启' : '已关闭'}</span></label>
       <label>默认质量<select value={settings.suite_quality} disabled={!editable || busy} onChange={e => void save({ suiteQuality:e.target.value })}><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
-      <span className={`shop-status ${services?.apimart ? 'positive' : 'warning'}`}>{services?.apimart ? 'APIMart 已配置' : 'APIMart 未配置'}</span>
+      <span className={`shop-status ${services?.apimart ? 'positive' : 'warning'}`}>{services?.apimart ? '图片生成服务可用' : '图片生成服务不可用'}</span>
+    </div>}
+    {settings && <div className="iw-hero-badges">
+      <b id="sku-restyle-title">SKU 图微调</b>
+      <small id="sku-restyle-help">仅对新创建的采集自动上架图片批次生效。微调文字排版、背景与光影，保持商品款式、颜色、材质、结构和规格文字一致；每张生成图会与对应原图核对，未通过会自动重试。多个 SKU 共用原图时只生成一次，每件商品最多处理 30 张不同原图。</small>
+      <label className="agent-switch"><input type="checkbox" role="switch" aria-labelledby="sku-restyle-title" aria-describedby="sku-restyle-help" checked={settings.auto_restyle_sku ?? false} disabled={!editable || busy || (!settings.auto_restyle_sku && (!settings.auto_replace || services?.apimart === false))} onChange={e => { if (e.target.checked) { setAgreed(false); setConfirming('sku') } else void save({ autoRestyleSku:false }) }}/><span>{settings.auto_restyle_sku ? '已开启' : '已关闭'}</span></label>
+      {!settings.auto_replace && <small>请先开启 AI 图片自动处理；总开关关闭时不创建新的 SKU 微调任务。</small>}
     </div>}
     <ShopHeroTemplates editable={editable}/>
     {settings && <HeroBadges key={settings.hero_badges.join('|')} saved={settings.hero_badges} editable={editable} busy={busy} save={badges => void save({ heroBadges:badges })}/>}
     {settings?.auto_replace && settings.enabled_at && <p className="shop-note">自 {new Date(settings.enabled_at).toLocaleString('zh-CN')} 起采集的商品会自动检查。</p>}
     {error && <p className="iw-error"><AlertCircle size={14}/>{error}</p>}
-    {confirming && <div className="dialog-layer shop-dialog"><button className="drawer-scrim" aria-label="取消" onClick={() => setConfirming(false)}/><section className="shop-modal" role="dialog" aria-modal="true" aria-label="开启 AI 图片自动处理">
-      <header><h2>开启 AI 图片自动处理</h2><button title="关闭" onClick={() => setConfirming(false)}><X size={18}/></button></header>
-      <div className="shop-modal-body"><p>采集自动上架的每件商品会生成 8 张新图，并上传 8 张到店铺相册，耗时约几分钟。</p><p>原图和生成图都不再检查水印或品牌 Logo：参考图里的他人标识可能被模型照搬到新图并直接发布，请自行确认商品和图片的使用权。</p>
+    {confirming && <div className="dialog-layer shop-dialog"><button className="drawer-scrim" aria-label="取消" onClick={() => setConfirming(null)}/><section ref={confirmation} className="shop-modal" role="dialog" aria-modal="true" aria-label={confirming === 'sku' ? '开启 SKU 图微调' : '开启 AI 图片自动处理'}>
+      <header><h2>{confirming === 'sku' ? '开启 SKU 图微调' : '开启 AI 图片自动处理'}</h2><button title="关闭" onClick={() => setConfirming(null)}><X size={18}/></button></header>
+      <div className="shop-modal-body">{confirming === 'sku' ? <p>开启后，新图片批次会为每张不同的 SKU 原图额外生成一张微调图，并进行商品与规格文字一致性校验，增加生图、校验费用和处理时间。已在处理的批次沿用原设置。</p> : <p>采集自动上架的每件商品会生成 8 张新图，并上传 8 张到店铺相册，耗时约几分钟。</p>}<p>原图和生成图都不再检查水印或品牌 Logo：参考图里的他人标识可能被模型照搬到新图并直接发布，请自行确认商品和图片的使用权。</p>
         <label className="shop-review-check"><input type="checkbox" checked={agreed} onChange={e => setAgreed(e.target.checked)}/>确认图片资料发送至模型服务并产生费用</label></div>
-      <footer><button className="shop-button" onClick={() => setConfirming(false)}>取消</button><button className="shop-button primary" disabled={!agreed || busy} onClick={() => void save({ autoReplace:true }, true)}><Bot size={16}/>开启</button></footer></section></div>}
+      <footer><button className="shop-button" onClick={() => setConfirming(null)}>取消</button><button className="shop-button primary" disabled={!agreed || busy} onClick={() => void save(confirming === 'sku' ? { autoRestyleSku:true } : { autoReplace:true }, true)}><Bot size={16}/>开启</button></footer></section></div>}
   </section>
 }
 

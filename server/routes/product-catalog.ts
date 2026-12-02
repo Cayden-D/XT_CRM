@@ -67,7 +67,10 @@ export async function productCatalogRoutes(app: FastifyInstance) {
       await client.query('SELECT id FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2 FOR UPDATE', [identity.connection_id, tenant(request)])
       const listing = (await client.query(`SELECT * FROM integration_1688_listings WHERE id=$1 AND tenant_id=$2 AND status<>'deleted' AND coalesce(deletion_state,'') NOT IN ('deleted','deleting') FOR UPDATE`, [id, tenant(request)])).rows[0]
       if (!listing) throw new IntegrationError('NOT_FOUND', '平台商品不存在。', 404)
-      if (listing.product_id) { await client.query('COMMIT'); return reply.send({ data: { productId: listing.product_id, created: false } }) }
+      if (listing.product_id) {
+        await client.query('UPDATE products SET deleted_at=NULL,updated_at=CASE WHEN deleted_at IS NOT NULL THEN now() ELSE updated_at END WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NOT NULL',[listing.product_id,tenant(request)])
+        await client.query('COMMIT'); return reply.send({ data: { productId: listing.product_id, created: false } })
+      }
       const info = (listing.snapshot ?? {}) as Json
       const skus = platformSkus(info) as { specId: string | null }[]
       const rawSkus = asArray(info.skuInfos)
@@ -86,8 +89,8 @@ export async function productCatalogRoutes(app: FastifyInstance) {
       for (const [position, raw] of rawSkus.entries()) {
         const attributes = Object.fromEntries(skuAttributes(raw).map(a => [a.name, a.value]))
         const price = String(raw.price ?? raw.consignPrice ?? '')
-        const variant = (await client.query('INSERT INTO product_variants(tenant_id,product_id,position,label,attributes,unit_price,stock)VALUES($1,$2,$3,$4,$5,$6,$7)RETURNING id',
-          [tenant(request), product.id, position, Object.values(attributes).join(' / ') || String(raw.specId ?? position + 1), JSON.stringify(attributes), NUMBER.test(price) ? Number(price) : 0, Number.isFinite(Number(raw.amountOnSale)) ? Number(raw.amountOnSale) : 0])).rows[0]
+        const variant = (await client.query('INSERT INTO product_variants(tenant_id,product_id,position,label,attributes,unit_price,stock,image_url)VALUES($1,$2,$3,$4,$5,$6,$7,$8)RETURNING id',
+          [tenant(request), product.id, position, Object.values(attributes).join(' / ') || String(raw.specId ?? position + 1), JSON.stringify(attributes), NUMBER.test(price) ? Number(price) : 0, Number.isFinite(Number(raw.amountOnSale)) ? Number(raw.amountOnSale) : 0, raw.skuImageUrl ? imageUrl(String(raw.skuImageUrl)) : null])).rows[0]
         if (raw.specId && skus.some(s => s.specId === raw.specId)) bindings.push({ specId: String(raw.specId), variantId: variant.id })
       }
       await client.query('UPDATE integration_1688_listings SET product_id=$3,sku_bindings=$4::jsonb,binding_revision=binding_revision+1 WHERE id=$1 AND tenant_id=$2', [id, tenant(request), product.id, JSON.stringify(bindings)])

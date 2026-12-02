@@ -9,6 +9,7 @@ import { checkDatabase } from './db.js'
 import { authRoutes } from './routes/auth.js'
 import { userRoutes } from './routes/users.js'
 import { accountRoutes } from './routes/accounts.js'
+import { productLibraryRoutes } from './routes/product-library.js'
 import { productRoutes } from './routes/products.js'
 import { productAttributeRoutes } from './routes/product-attributes.js'
 import { productCatalogRoutes } from './routes/product-catalog.js'
@@ -71,6 +72,7 @@ export async function buildApp() {
   await app.register(userRoutes, { prefix: '/api/users' })
   await app.register(accountRoutes, { prefix: '/api/accounts' })
   await app.register(productRoutes, { prefix: '/api/products' })
+  await app.register(productLibraryRoutes, { prefix: '/api/products' })
   await app.register(productAttributeRoutes, { prefix: '/api/products' })
   await app.register(productCatalogRoutes, { prefix: '/api/products' })
   await app.register(productCollectionRoutes, { prefix: '/api/product-collections' })

@@ -1,3 +1,4 @@
+import { verifySkuRestyle } from './sku-image-restyle.js'
 import { randomUUID } from 'node:crypto'
 import sharp from 'sharp'
 import { config } from '../config.js'
@@ -353,9 +354,9 @@ async function brandLogoOf(asset: Asset) {
 type Asset = { id: string; tenant_id: string; operation: string; provider: string; model: string | null; reference_urls: string[]; source_url: string | null; options: Json; prompt: string | null; status: string; task_id: string | null; attempts: number; created_at: Date }
 const GENERATION_ATTEMPTS = 4
 const GENERATION_RETRY_MS = 20 * 60_000
-const retryable = (error: unknown) => error instanceof IntegrationError && ['APIMART_RATE_LIMIT', 'APIMART_NETWORK', 'IMAGE_MODEL_NETWORK', 'IMAGE_MODEL_TIMEOUT', 'APIMART_FAILED', 'APIMART_INVALID', 'APIMART_RESPONSE', 'APIMART_TASK_FAILED'].includes(error.code)
+const retryable = (error: unknown) => error instanceof IntegrationError && ['APIMART_RATE_LIMIT', 'APIMART_NETWORK', 'IMAGE_MODEL_NETWORK', 'IMAGE_MODEL_TIMEOUT', 'APIMART_FAILED', 'APIMART_INVALID', 'APIMART_RESPONSE', 'APIMART_TASK_FAILED', 'SKU_IMAGE_MISMATCH'].includes(error.code)
 /** Failures after the provider finished: the paid result is fetched and saved again instead of generating anew. */
-export const STORAGE_ERRORS = ['OSS_IMAGE_UPLOAD', 'OSS_IMAGE_READ', 'IMAGE_DOWNLOAD_FAILED']
+export const STORAGE_ERRORS = ['OSS_IMAGE_UPLOAD', 'OSS_IMAGE_READ', 'IMAGE_DOWNLOAD_FAILED', 'SKU_IMAGE_CHECK_FAILED']
 const STORAGE_RETRY_MS = 60 * 60_000
 
 async function complete(asset: Asset, png: Buffer, cost?: number) {
@@ -373,9 +374,10 @@ async function complete(asset: Asset, png: Buffer, cost?: number) {
   else if (mode === CUSTOM_HERO_FRAME) normalized = await applyCustomHeroFrame(decoded.png, width, height, await readImage(asset.options.heroFrameKey, asset.tenant_id), asset.options.heroFrameInsets)
   else if (asset.options.brand?.logo) normalized = await applyLogo(decoded.png, await readImage(await brandLogoOf(asset), asset.tenant_id))
   const key = await storeImage(asset.tenant_id, asset.id, normalized)
+  if (asset.operation === 'sku_restyle') await verifySkuRestyle(await referenceUrl(asset.tenant_id, asset.reference_urls[0]), await imageUrl(key, asset.tenant_id), asset.options.skuTextModel as QwenModel)
   let finding: Finding | undefined
   // Made for automatic listing with AI images on: the owner chose to publish generated pictures without screening.
-  if (asset.options.unchecked) finding = { readable: true, watermark: false, rightsRisk: false, reason: '未检查：已开启 AI 生图自动上架，生成图不做水印/Logo 复检。' }
+  if (asset.options.unchecked) finding = { readable: true, watermark: false, rightsRisk: false, reason: asset.operation === 'sku_restyle' ? '已通过 SKU 商品及规格一致性校验；未检查水印/Logo。' : '未检查：已开启 AI 生图自动上架，生成图不做水印/Logo 复检。' }
   else try {
     const url = await imageUrl(key, asset.tenant_id)
     const target = asset.options.listingConnectionId ?? assetShop(asset.options)
@@ -396,7 +398,7 @@ async function fail(asset: Asset, error: unknown) {
   if (retryable(error) && asset.attempts < GENERATION_ATTEMPTS && Date.now() - new Date(asset.created_at).getTime() < GENERATION_RETRY_MS) {
     // A terminal provider task cannot recover by polling its old id. Resubmit only that picture, with the same inputs;
     // network/polling failures keep the accepted task, and storage failures keep the already paid result above.
-    const resubmit = error instanceof IntegrationError && error.code === 'APIMART_TASK_FAILED'
+    const resubmit = error instanceof IntegrationError && ['APIMART_TASK_FAILED', 'SKU_IMAGE_MISMATCH'].includes(error.code)
     const retryMessage = asset.status === 'pending' || resubmit
       ? `${message}（稍后自动重试，第 ${asset.attempts}/${GENERATION_ATTEMPTS - 1} 次）`
       : `${message}（稍后自动查询生成结果）`

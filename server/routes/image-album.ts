@@ -68,6 +68,7 @@ export async function imageAlbumRoutes(app: FastifyInstance) {
     const { id } = idParams.parse(request.params)
     const asset = await assetOf(tenant(request), id)
     const applied = asset.applied_to as { collectedProductId: string; previousUrl: string | null; productId: string | null } | null
+    if (asset.applied_to?.placement === 'sku') throw new IntegrationError('NOT_MAIN_IMAGE', '这张图片用于 SKU，不能按主图方式撤销。', 409)
     if (!applied || !asset.photo_url) throw new IntegrationError('NOT_APPLIED', '这张图片没有替换过主图。', 409)
     const client = await db.connect()
     try {

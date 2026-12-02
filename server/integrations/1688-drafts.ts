@@ -1,5 +1,6 @@
 import { saleDimensions, mapReviewedVariants } from '../../shared/1688-skus.js'
 import { fillPublishTemplate } from './1688-publish-template.js'
+import { resolveLibraryImages } from './product-library-images.js'
 import { db } from '../db.js'
 import { callProductApi, IntegrationError, parseBusinessData } from './1688.js'
 import { collectedCategoryDefaults } from './1688-collected-attributes.js'
@@ -28,7 +29,8 @@ function withDetail(platform:unknown,content:string){
   return {...base,detailList:list.map((item:Json,index:number)=>index===0?{...item,content,contentUrl:null}:item)}
 }
 export async function createDraftFromProduct(input:{tenantId:string;actorId:string;requestId:string;connectionId:string;product:Json;catId:string;scene:'cbu'|'popular'|'industry'|'processing';reuse?:boolean}){
-  const {tenantId,actorId,requestId,connectionId,product,catId,scene}=input
+  const {tenantId,actorId,requestId,connectionId,product:storedProduct,catId,scene}=input
+  const product=(await resolveLibraryImages([storedProduct],tenantId))[0]
   if(input.reuse){
     const existing=(await db.query('SELECT * FROM integration_1688_publish_drafts WHERE tenant_id=$1 AND connection_id=$2 AND product_id=$3',[tenantId,connectionId,product.id])).rows[0]
     if(existing){if(!['draft','failed'].includes(existing.status))throw new IntegrationError('DRAFT_EXISTS','该商品已有不可自动重试的发布记录。',409);return existing}
