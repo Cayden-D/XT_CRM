@@ -43,14 +43,14 @@ export function ladderTiers(text:unknown){
 const escapeHtml=(value:string)=>value.replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]!))
 const sourceSku=(source:Json)=>`COL-${createHash('sha256').update(`${source.tenant_id}:${source.source}:${source.source_product_id}`).digest('hex').slice(0,24).toUpperCase()}`
 
-export async function enqueueCollectedProduct(client:PoolClient,source:Json,actorId:string){
+export async function enqueueCollectedProduct(client:PoolClient,source:Json,actorId:string,recollected=false){
   if(source.source!=='1688'||source.product_id)return null
   const target=(await client.query(`SELECT connection_id FROM collection_listing_shops WHERE tenant_id=$1 AND ($2::uuid IS NULL OR connection_id=$2) ORDER BY enabled_at,connection_id LIMIT 1`,[source.tenant_id,source.target_connection_id??null])).rows[0]
   if(!target)return null
   const job=(await client.query(`INSERT INTO integration_1688_collection_queue_jobs(tenant_id,connection_id,collected_product_id,actor_id,source_updated_at)VALUES($1,$2,$3,$4,$5)
     ON CONFLICT(collected_product_id) DO UPDATE SET connection_id=excluded.connection_id,actor_id=excluded.actor_id,source_updated_at=excluded.source_updated_at,
       status='queued',phase='screening',attempts=0,available_at=now(),worker_id=NULL,lease_until=NULL,message=NULL,report='{}',updated_at=now()
-    WHERE integration_1688_collection_queue_jobs.status='cancelled' AND integration_1688_collection_queue_jobs.product_id IS NULL AND integration_1688_collection_queue_jobs.draft_id IS NULL RETURNING id`,[source.tenant_id,target.connection_id,source.id,actorId,source.updated_at])).rows[0]
+    WHERE (integration_1688_collection_queue_jobs.status='cancelled' OR ($6::boolean AND integration_1688_collection_queue_jobs.status IN ('blocked','failed'))) AND integration_1688_collection_queue_jobs.product_id IS NULL AND integration_1688_collection_queue_jobs.draft_id IS NULL RETURNING id`,[source.tenant_id,target.connection_id,source.id,actorId,source.updated_at,recollected])).rows[0]
   if(job)await client.query("UPDATE collected_products SET processing_status='ai_processing' WHERE id=$1",[source.id])
   return job?.id||null
 }
@@ -68,7 +68,7 @@ function checkedSource(source:Json,variants:Json[]){
 }
 
 async function claim(workerId:string){
-  const result=await db.query(`WITH next AS (SELECT j.id FROM integration_1688_collection_queue_jobs j JOIN integration_1688_collection_queue_settings q ON q.connection_id=j.connection_id AND q.enabled JOIN integration_1688_agent_settings a ON a.connection_id=j.connection_id AND a.enabled JOIN integration_1688_connections c ON c.id=j.connection_id AND c.status='connected' WHERE j.status='queued' AND j.available_at<=now() ORDER BY j.created_at FOR UPDATE OF j SKIP LOCKED LIMIT 1) UPDATE integration_1688_collection_queue_jobs j SET status='processing',phase='screening',attempts=attempts+1,worker_id=$1,lease_until=now()+interval '2 minutes',updated_at=now() FROM next WHERE j.id=next.id RETURNING j.*`,[workerId])
+  const result=await db.query(`WITH next AS (SELECT j.id FROM integration_1688_collection_queue_jobs j JOIN integration_1688_collection_queue_settings q ON q.connection_id=j.connection_id AND q.enabled JOIN integration_1688_agent_settings a ON a.connection_id=j.connection_id AND a.enabled JOIN integration_1688_connections c ON c.id=j.connection_id AND c.status='connected' WHERE j.status='queued' AND j.attempts<3 AND j.available_at<=now() ORDER BY j.created_at FOR UPDATE OF j SKIP LOCKED LIMIT 1) UPDATE integration_1688_collection_queue_jobs j SET status='processing',phase='screening',attempts=attempts+1,worker_id=$1,lease_until=now()+interval '2 minutes',updated_at=now() FROM next WHERE j.id=next.id RETURNING j.*`,[workerId])
   return result.rows[0] as QueueJob|undefined
 }
 
@@ -145,7 +145,7 @@ async function generateListingImages(job:QueueJob,source:Json,variants:Json[],ac
     // A new queue attempt may reuse its images only for the same shop and template revision.
     const key=frame?.mode===CUSTOM_HERO_FRAME?frame.key:null
     const reusable=(await db.query(`SELECT batch_id FROM image_assets WHERE collected_product_id=$1 AND tenant_id=$2
-      AND options->>'unchecked'='true' AND options->>'listingConnectionId'=$5 AND ($13::boolean OR options->>'suiteCopyVersion'=$11) AND applied_to IS NULL
+      AND created_at>=$15::timestamptz AND options->>'unchecked'='true' AND options->>'listingConnectionId'=$5 AND ($13::boolean OR options->>'suiteCopyVersion'=$11) AND applied_to IS NULL
       GROUP BY batch_id HAVING count(*) FILTER (WHERE operation=ANY($4))=$3 AND count(DISTINCT operation) FILTER (WHERE operation=ANY($4))=$3
         AND ($13::boolean OR bool_or(operation='suite_hero' AND coalesce((options->>'skuRestyleEnabled')::boolean,false)=$14))
         AND bool_and(status<>'failed' OR (${storageFailure}))
@@ -153,7 +153,7 @@ async function generateListingImages(job:QueueJob,source:Json,variants:Json[],ac
           AND options->'heroShopCopy' IS NOT DISTINCT FROM $12::jsonb)
         AND bool_or(operation='suite_selling' AND options#>>'{brand,id}' IS NOT DISTINCT FROM $8 AND options#>>'{brand,name}' IS NOT DISTINCT FROM $9
           AND options#>>'{brand,connectionId}' IS NOT DISTINCT FROM $10)))
-      ORDER BY max(created_at) DESC LIMIT 1`,[source.id,job.tenant_id,GENERATED.length,GENERATED,job.connection_id,frame?.mode??null,key,brand?.id??null,brand?.name??null,brand?.connection_id??null,SUITE_COPY_VERSION,design?.copy?JSON.stringify(design.copy):null,resumeUpload,settings?.auto_restyle_sku??false])).rows[0]
+      ORDER BY max(created_at) DESC LIMIT 1`,[source.id,job.tenant_id,GENERATED.length,GENERATED,job.connection_id,frame?.mode??null,key,brand?.id??null,brand?.name??null,brand?.connection_id??null,SUITE_COPY_VERSION,design?.copy?JSON.stringify(design.copy):null,resumeUpload,settings?.auto_restyle_sku??false,source.collected_at])).rows[0]
     if(reusable)state.imageBatch=reusable.batch_id
   }
   const batchScope=`batch_id=$1 AND tenant_id=$2 AND collected_product_id=$3 AND options->>'listingConnectionId'=$4 AND options->>'unchecked'='true'`
@@ -383,7 +383,20 @@ export async function runCollectionQueueOnce(workerId=randomUUID()){
 }
 
 export async function recoverCollectionQueue(tenantId?:string){
-  await db.query(`UPDATE integration_1688_collection_queue_jobs SET status=CASE WHEN phase='screening' AND attempts<3 THEN 'queued' WHEN phase='screening' THEN 'failed' ELSE 'unknown' END,message=CASE WHEN phase='screening' THEN '执行进程中断，等待重试或人工核对。' ELSE '执行进程中断且可能已创建产品或提交平台，请人工核对，禁止自动重试。' END,available_at=now()+interval '15 seconds',worker_id=NULL,lease_until=NULL,updated_at=now() WHERE status='processing' AND lease_until<now() AND ($1::uuid IS NULL OR tenant_id=$1)`,[tenantId||null])
+  // Legacy queued rows at the retry limit would violate the attempts CHECK on every claim and starve later jobs.
+  await db.query(`UPDATE integration_1688_collection_queue_jobs SET status=CASE WHEN phase='publishing' AND draft_id IS NULL THEN 'unknown' ELSE 'failed' END,message=CASE WHEN phase='publishing' AND draft_id IS NULL THEN '任务已进入发布阶段但缺少草稿记录，请核对发布结果。' ELSE '任务已达到自动重试上限，请重新入队或删除采集记录。' END,worker_id=NULL,lease_until=NULL,updated_at=now()
+    WHERE status='queued' AND attempts>=3 AND ($1::uuid IS NULL OR tenant_id=$1)`,[tenantId??null])
+  // A disconnected shop or disabled queue cannot be claimed. Surface the reason instead of waiting forever.
+  await db.query(`UPDATE integration_1688_collection_queue_jobs j SET status='blocked',message=CASE
+      WHEN NOT EXISTS(SELECT 1 FROM integration_1688_connections c WHERE c.id=j.connection_id AND c.tenant_id=j.tenant_id AND c.status='connected') THEN '店铺连接已失效，请重新授权后重试，或取消排队。'
+      ELSE '自动上架队列或 Agent 模式未启用，请开启后重试，或取消排队。' END,
+      worker_id=NULL,lease_until=NULL,updated_at=now()
+    WHERE j.status='queued' AND j.updated_at<now()-interval '2 minutes' AND ($1::uuid IS NULL OR j.tenant_id=$1)
+      AND NOT EXISTS(SELECT 1 FROM integration_1688_connections c
+        JOIN integration_1688_collection_queue_settings q ON q.connection_id=c.id AND q.tenant_id=c.tenant_id AND q.enabled
+        JOIN integration_1688_agent_settings a ON a.connection_id=c.id AND a.tenant_id=c.tenant_id AND a.enabled
+        WHERE c.id=j.connection_id AND c.tenant_id=j.tenant_id AND c.status='connected')`,[tenantId??null])
+  await db.query(`UPDATE integration_1688_collection_queue_jobs SET status=CASE WHEN phase='screening' AND attempts<3 THEN 'queued' WHEN phase='screening' THEN 'failed' ELSE 'unknown' END,message=CASE WHEN phase='screening' THEN '执行进程中断，等待重试或人工核对。' ELSE '执行进程中断且可能已创建产品或提交平台，请人工核对，禁止自动重试。' END,available_at=now()+interval '15 seconds',worker_id=NULL,lease_until=NULL,updated_at=now() WHERE status='processing' AND (lease_until<now() OR (lease_until IS NULL AND updated_at<now()-interval '2 minutes')) AND ($1::uuid IS NULL OR tenant_id=$1)`,[tenantId||null])
 }
 
 /**

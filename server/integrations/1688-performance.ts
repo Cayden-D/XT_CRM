@@ -1,5 +1,5 @@
 import { db } from '../db.js'
-import { appCredentials, connectionToken, gateway, IntegrationError, recordOperation, signApi } from './1688.js'
+import { appCredentials, connectionToken, gateway, IntegrationError, markConsoleTokenRejected, recordOperation, signApi } from './1688.js'
 
 // Read-only interfaces from the performance solution document, keyed to their namespace.
 // Keyword writes back the 关键词库 feature.
@@ -28,8 +28,10 @@ async function invoke(id: string, tenantId: string, actorId: string | null, name
   const namespace = performanceApis[name]
   if (!namespace) throw new IntegrationError('API_NOT_SUPPORTED', '该绩效接口尚未接入。', 400)
   const started = Date.now()
+  let tokenVersion:string|undefined
   try {
     const { connection, grant } = await connectionToken(id, tenantId, actorId, false, 'performance')
+    tokenVersion=connection.token_ciphertext
     const credentials = appCredentials('performance')
     const path = `param2/1/${namespace}/${name}/${credentials.appKey}`
     const params: Record<string, string> = { access_token: grant.access_token, _aop_timestamp: String(Date.now()) }
@@ -40,6 +42,7 @@ async function invoke(id: string, tenantId: string, actorId: string | null, name
     await recordOperation(tenantId, id, actorId, name, started, undefined, requestId, 'performance')
     return { connection, result }
   } catch (error) {
+    await markConsoleTokenRejected(id,tenantId,'performance',error,tokenVersion)
     await recordOperation(tenantId, id, actorId, name, started, error, requestId, 'performance')
     throw error
   }

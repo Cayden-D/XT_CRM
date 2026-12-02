@@ -1,3 +1,4 @@
+import ConsoleTokenAuthorization from './ConsoleTokenAuthorization'
 import DeleteListing from './1688DeleteListing'
 import { rememberAuthorization } from './OAuthReturn'
 import LogisticsEditor from './1688LogisticsEditor'
@@ -28,6 +29,7 @@ function Modal({title,children,close,wide=false}:{title:string;children:ReactNod
 
 /** The product app's panels: publish drafts (商品), connections and call log (设置). */
 export default function ShopPanel({user,view}:{user:SessionUser;view:'connections'|'drafts'|'operations'}) {
+  const [tokenConnection,setTokenConnection]=useState<{id:string;name:string}|null|undefined>()
   const [connections,setConnections]=useState<ShopConnection[]>([]),[selected,setSelected]=useState(''),[configured,setConfigured]=useState(false)
   const [drafts,setDrafts]=useState<PublishDraft[]>([]),[operations,setOperations]=useState<IntegrationOperation[]>([])
   const [page,setPage]=useState(1),[loading,setLoading]=useState(true),[busy,setBusy]=useState(''),[error,setError]=useState(''),[notice,setNotice]=useState('')
@@ -58,18 +60,20 @@ export default function ShopPanel({user,view}:{user:SessionUser;view:'connection
       {view==='drafts'&&connections.length>1?<div className="shop-select"><Store size={16}/><select aria-label="目标店铺" value={selected} disabled={Boolean(busy)} onChange={e=>setSelected(e.target.value)}>{connections.map(c=><option key={c.id} value={c.id}>{c.display_name} · {statusNames[c.status]}</option>)}</select></div>:<span/>}
       <div className="shop-commandbar">
         {view==='drafts'&&canPublish&&<button className="shop-button primary" disabled={!selected||Boolean(busy)} onClick={()=>setCreate(true)}><FilePlus2 size={16}/>新建草稿</button>}
+        {view==='connections'&&canManage&&<button className="shop-button" disabled={!configured||Boolean(busy)} onClick={()=>setTokenConnection(null)} aria-label="商品应用 Token 授权">Token 授权</button>}
         {view==='connections'&&canManage&&<button className="shop-button primary" disabled={!configured||Boolean(busy)} onClick={()=>void authorize()}><Link2 size={16}/>授权商品应用</button>}
       </div>
     </div>}
     {loading?<div className="shop-empty"><LoaderCircle size={26} className="spin"/><p>正在读取店铺数据…</p></div>:<>
-      {view==='connections'&&<div className="shop-table-scroll"><table className="shop-table"><thead><tr><th>店铺</th><th>状态</th><th>授权到期</th><th/></tr></thead><tbody>{connections.map(c=><tr key={c.id}><td><strong>{c.display_name}</strong><small>{c.member_id||c.login_id}</small></td><td><Status value={c.status}/></td><td>{time(c.refresh_expires_at)}</td><td><div className="shop-row-actions conn-actions">{canManage&&(c.status==='disabled'?<button title="删除这个连接" aria-label={`删除 ${c.display_name}`} disabled={Boolean(busy)} onClick={()=>setRemove(c)}>删除</button>:<>
+      {view==='connections'&&<div className="shop-table-scroll"><table className="shop-table"><thead><tr><th>店铺</th><th>状态</th><th>授权到期</th><th/></tr></thead><tbody>{connections.map(c=><tr key={c.id}><td><strong>{c.display_name}</strong><small>{c.member_id||c.login_id}</small></td><td><Status value={c.status}/></td><td>{c.authorization_type==='console_token'?'控制台 Token · 平台管理有效期':time(c.refresh_expires_at)}</td><td><div className="shop-row-actions conn-actions">{canManage&&(c.status==='disabled'?<button title="删除这个连接" aria-label={`删除 ${c.display_name}`} disabled={Boolean(busy)} onClick={()=>setRemove(c)}>删除</button>:<>
         {c.status==='connected'&&<button title="验证账号接口是否可用" aria-label={`验证 ${c.display_name}`} disabled={Boolean(busy)} onClick={()=>void action(c.id,()=>testShopConnection(c.id),'账号信息验证成功')}>验证</button>}
-        {c.status==='connected'&&<button title="刷新访问令牌" aria-label={`刷新 ${c.display_name} 令牌`} disabled={Boolean(busy)} onClick={()=>void action(c.id,()=>refreshShopToken(c.id),'访问令牌已刷新')}>刷新</button>}
+        {c.authorization_type==='console_token'?<button title="更新控制台 Token" aria-label={`更新 ${c.display_name} Token`} disabled={Boolean(busy)} onClick={()=>setTokenConnection({id:c.id,name:c.display_name})}>更新 Token</button>:c.status==='connected'&&<button title="刷新访问令牌" aria-label={`刷新 ${c.display_name} 令牌`} disabled={Boolean(busy)} onClick={()=>void action(c.id,()=>refreshShopToken(c.id),'访问令牌已刷新')}>刷新</button>}
         <button title="停止同步和发布；停用后可删除" aria-label={`停用 ${c.display_name}`} disabled={Boolean(busy)} onClick={()=>setDisable(c)}>停用</button></>)}</div></td></tr>)}</tbody></table>{!connections.length&&<Empty text={configured?'还没有授权':'服务器尚未配置商品应用'}/>}</div>}
       {view==='drafts'&&<div className="shop-table-scroll"><table className="shop-table"><thead><tr><th>商品</th><th>店铺</th><th>状态</th><th/></tr></thead><tbody>{drafts.map(item=><tr key={item.id}><td><strong>{item.name}</strong><small>{item.sku}</small></td><td>{item.display_name}</td><td><Status value={item.status}/>{item.last_error_code&&<small>{item.last_error_code}</small>}</td><td><button className="shop-icon" title="编辑发布草稿" aria-label={`查看草稿 ${item.name}`} disabled={Boolean(busy)} onClick={()=>void openDraft(item.id)}><ChevronRight size={17}/></button></td></tr>)}</tbody></table>{!drafts.length&&<Empty text="还没有草稿"/>}</div>}
       {view==='operations'&&<div className="shop-table-scroll"><table className="shop-table"><thead><tr><th>时间</th><th>店铺</th><th>接口 / 操作</th><th>结果</th><th>错误码</th><th>耗时</th></tr></thead><tbody>{operations.map(item=><tr key={item.id}><td>{time(item.created_at)}</td><td>{item.display_name||'—'}</td><td><code>{item.api_name}</code></td><td><Status value={item.outcome}/></td><td>{item.error_code||'—'}</td><td>{item.duration_ms} ms</td></tr>)}</tbody></table>{!operations.length&&<Empty text="暂无调用记录"/>}</div>}
     </>}
     {view==='operations'&&<div className="shop-pagination"><button className="shop-icon" title="上一页" disabled={loading||page===1||Boolean(busy)} onClick={()=>setPage(p=>p-1)}><ChevronLeft size={17}/></button><span>第 {page} 页</span><button className="shop-icon" title="下一页" disabled={loading||Boolean(busy)||operations.length<50} onClick={()=>setPage(p=>p+1)}><ChevronRight size={17}/></button></div>}
+    {tokenConnection!==undefined&&<ConsoleTokenAuthorization purpose="product" connection={tokenConnection} close={()=>setTokenConnection(undefined)} saved={()=>{setTokenConnection(undefined);setNotice('商品应用 Token 授权已完成');void load()}}/>}
     {remove&&<ConnectionDelete name={remove.display_name} account={remove.member_id||remove.login_id} close={()=>setRemove(null)} done={()=>{setRemove(null);setNotice('店铺连接已删除');void load()}} remove={()=>deleteShopConnection(remove.id)}
       impact={async()=>{const u=(await getShopConnectionUsage(remove.id)).data;return{blocked:u.published?`这个店铺有 ${u.published} 个通过本系统发布过的商品，发布记录需要保留，不能删除；保持停用即可。`:null,
         removes:[u.listings&&`${u.listings} 件已同步的平台商品${u.bound?`（其中 ${u.bound} 件关联了正式产品，关联关系会一起删除）`:''}`,u.drafts&&`${u.drafts} 个未发布的草稿`,u.queue_jobs&&`${u.queue_jobs} 条上架队列记录`,u.agent_jobs&&`${u.agent_jobs} 条 Agent 任务记录`].filter((x):x is string=>Boolean(x))}}}/>}

@@ -1,3 +1,4 @@
+import { tokenAuthorizationRoutes } from './1688-token-authorization.js'
 import { deleteListingRoutes } from './1688-delete.js'
 import { validateLogistics } from '../../shared/1688-logistics.js'
 import { titleLength, titleLimit } from '../../shared/1688-title.js'
@@ -209,6 +210,7 @@ async function connectionUsage(id: string, tenantId: string) {
 }
 
 export async function integration1688Routes(app: FastifyInstance) {
+  await tokenAuthorizationRoutes(app,'product')
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof IntegrationError) return reply.code(error.statusCode).send({ error: error.code, message: error.message })
     if (error instanceof z.ZodError) return reply.code(400).send({ error: 'VALIDATION_ERROR', message: '字段格式不正确。', details: error.flatten() })

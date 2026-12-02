@@ -512,7 +512,15 @@ try {
   assert.equal((await db.query('SELECT count(*)::int AS n FROM image_assets WHERE collected_product_id=$1',[tooMany])).rows[0].n,0)
   assert.equal(submits,beforeLimitSubmits)
 
-  console.log(JSON.stringify({ offKeepsBlocking: 'ok', generatesEight: 'ok', shopTemplates: 'ok', albumFailureStops: 'ok', albumCreatedOnce: 'ok', albumFoundByName: 'ok', albumRolloverRecovery: 'ok', retryReusesBatch: 'ok', publishedUnchecked: 'ok', skuAsCollected: 'ok', skuRestyle: 'ok', skuMapping: 'ok', skuConsistencyRetry: 'ok', skuUploadResume: 'ok', skuPolicySnapshot: 'ok', skuLimit: 'ok', heroCopy: 'ok', sourcePackage: 'ok', generationRetried: 'ok', retryContinuesListing: 'ok', uploadRetried: 'ok', ossSavedAgain: 'ok', creditsChecked: 'ok', creditsCharged: 'ok', autoResume: 'ok', livePlatformWrites: 0 }))
+  // A newly re-collected source cannot reuse old pictures just because shop and template still match.
+  await setSkuRestyle(false)
+  const recollectedSource=await collect(connection.id),originalBatch=(await run(recollectedSource)).report.imageBatch
+  await db.query("UPDATE collected_products SET collected_at=now()+interval '1 millisecond' WHERE id=$1",[recollectedSource])
+  await db.query("UPDATE integration_1688_collection_queue_jobs SET report='{}' WHERE collected_product_id=$1",[recollectedSource])
+  const freshBatch=(await run(recollectedSource)).report.imageBatch
+  assert.ok(freshBatch);assert.notEqual(freshBatch,originalBatch,'only a current collection snapshot can reuse its images')
+
+  console.log(JSON.stringify({ offKeepsBlocking: 'ok', generatesEight: 'ok', shopTemplates: 'ok', albumFailureStops: 'ok', albumCreatedOnce: 'ok', albumFoundByName: 'ok', albumRolloverRecovery: 'ok', retryReusesBatch: 'ok', recollectionStartsNewBatch: 'ok', publishedUnchecked: 'ok', skuAsCollected: 'ok', skuRestyle: 'ok', skuMapping: 'ok', skuConsistencyRetry: 'ok', skuUploadResume: 'ok', skuPolicySnapshot: 'ok', skuLimit: 'ok', heroCopy: 'ok', sourcePackage: 'ok', generationRetried: 'ok', retryContinuesListing: 'ok', uploadRetried: 'ok', ossSavedAgain: 'ok', creditsChecked: 'ok', creditsCharged: 'ok', autoResume: 'ok', livePlatformWrites: 0 }))
 } finally {
   globalThis.fetch = originalFetch
   Object.assign(OSS.prototype, originalOss)

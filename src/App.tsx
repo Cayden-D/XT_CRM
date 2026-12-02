@@ -1,3 +1,4 @@
+import AlbumManagerPage from './AlbumManagerPage'
 import { useEffect, useState } from 'react'
 import { LogOut, Menu, Sparkles } from 'lucide-react'
 import AgentQueueSettings from './AgentQueueSettings'
@@ -70,7 +71,7 @@ function Page({ route: { section, tab }, user, intent, toolKey }: { route: Route
       if (tab.id === 'queue') return <AgentQueueSettings user={user} />
       return <ShopPanel user={user} view="drafts" />
     case 'catalog': return <ProductCatalogPage user={user} />
-    case 'images': return tab.id === 'brands' ? <BrandsPage /> : tab.id === 'suite' ? <ImageSuitePage key={`suite-${toolKey}`} user={user} intent={intent} /> : <ImageEditPage key={`edit-${toolKey}`} user={user} intent={intent} />
+    case 'images': return tab.id === 'albums' ? <AlbumManagerPage user={user} /> : tab.id === 'brands' ? <BrandsPage /> : tab.id === 'suite' ? <ImageSuitePage key={`suite-${toolKey}`} user={user} intent={intent} /> : <ImageEditPage key={`edit-${toolKey}`} user={user} intent={intent} />
     case 'performance': return <PerformancePage user={user} view={tab.id as PerfView} />
     default: break
   }

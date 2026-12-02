@@ -3,11 +3,13 @@ import { z } from 'zod'
 import { db } from '../db.js'
 import { requirePermission } from '../auth.js'
 import { collectionQueueMessage, IntegrationError } from '../integrations/1688.js'
-import { enqueueCollectedProduct } from '../integrations/1688-collection-queue.js'
+import { cancelQueuedCollection } from '../integrations/collection-queue-controls.js'
+import { enqueueCollectedProduct, recoverCollectionQueue } from '../integrations/1688-collection-queue.js'
 
 const idSchema=z.object({id:z.string().uuid()})
 
 async function retryJobs(tenantId:string,actorId:string,ids:string[],byProduct:boolean){
+  await recoverCollectionQueue(tenantId)
   const target=byProduct?'j.collected_product_id':'j.id'
   const {rows}=await db.query<{id:string;collected_product_id:string}>(`WITH sources AS MATERIALIZED (
     SELECT p.id,p.product_id,p.updated_at FROM collected_products p
@@ -25,7 +27,7 @@ async function retryJobs(tenantId:string,actorId:string,ids:string[],byProduct:b
       AND q.connection_id=j.connection_id AND q.tenant_id=j.tenant_id AND q.enabled
       AND a.connection_id=j.connection_id AND a.tenant_id=j.tenant_id AND a.enabled
       AND c.id=j.connection_id AND c.tenant_id=j.tenant_id AND c.status='connected'
-      AND j.status IN ('blocked','failed') AND ((j.product_id IS NULL AND j.draft_id IS NULL AND p.product_id IS NULL)
+      AND j.status IN ('blocked','failed','cancelled') AND ((j.product_id IS NULL AND j.draft_id IS NULL AND p.product_id IS NULL)
         OR EXISTS(SELECT 1 FROM integration_1688_publish_drafts d WHERE d.id=j.draft_id AND d.tenant_id=j.tenant_id
           AND d.status IN ('draft','failed') AND d.offer_id IS NULL))
     RETURNING j.id,j.collected_product_id
@@ -39,6 +41,7 @@ async function retryJobs(tenantId:string,actorId:string,ids:string[],byProduct:b
 export async function collectionQueueRoutes(app:FastifyInstance){
   app.get('/agent/queue',{preHandler:requirePermission('integration:read')},async request=>{
     const tenant=request.authUser.tenantId
+    await recoverCollectionQueue(tenant)
     const settings=(await db.query(`SELECT c.id,c.display_name,c.status AS connection_status,coalesce(a.enabled,false) AS agent_enabled,coalesce(q.enabled,false) AS enabled,coalesce(q.revision,0) AS revision FROM integration_1688_connections c LEFT JOIN integration_1688_agent_settings a ON a.connection_id=c.id LEFT JOIN integration_1688_collection_queue_settings q ON q.connection_id=c.id WHERE c.tenant_id=$1 ORDER BY c.created_at`,[tenant])).rows
     const parsed=z.object({page:z.coerce.number().int().min(1).max(1000000).default(1),pageSize:z.coerce.number().int().min(1).max(100).default(20),status:z.enum(['queued','processing','blocked','failed','published','unknown','cancelled']).optional(),connectionId:z.string().uuid().optional(),search:z.string().trim().max(100).optional()}).safeParse(request.query)
     if(!parsed.success)throw new IntegrationError('INVALID_QUEUE_FILTER','分页或筛选参数不正确。',400)
@@ -77,6 +80,20 @@ export async function collectionQueueRoutes(app:FastifyInstance){
       const jobId=await enqueueCollectedProduct(client,source,request.authUser.sub)
       if(!jobId)throw new IntegrationError('QUEUE_DISABLED','没有启用采集自动上品的店铺，或该商品已入队。',409)
       await client.query('COMMIT');return {data:{id:jobId,status:'queued'}}
+    }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
+  })
+  app.post('/agent/queue/:id/cancel',{preHandler:[requirePermission('integration:publish'),requirePermission('collection:read')]},async request=>{
+    const {id}=idSchema.parse(request.params)
+    z.object({confirmed:z.literal(true)}).strict().parse(request.body)
+    const tenant=request.authUser.tenantId,client=await db.connect()
+    try{
+      await client.query('BEGIN')
+      const source=(await client.query('SELECT id FROM collected_products WHERE id=$1 AND tenant_id=$2 FOR UPDATE',[id,tenant])).rows[0]
+      if(!source)throw new IntegrationError('NOT_FOUND','采集商品不存在。',404)
+      const job=await cancelQueuedCollection(client,tenant,id)
+      if(!job||job.status!=='cancelled')throw new IntegrationError('QUEUE_CANNOT_CANCEL','只有尚未开始的排队任务可以取消，请刷新查看当前状态。',409)
+      await client.query("INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,request_id)VALUES($1,$2,'1688.queue.cancel','collected_product',$3,$4)",[tenant,request.authUser.sub,id,request.id])
+      await client.query('COMMIT');return {data:{id:job.id,status:'cancelled'}}
     }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
   })
   app.post('/agent/queue-jobs/:id/retry',{preHandler:[requirePermission('integration:publish'),requirePermission('collection:read')]},async request=>{

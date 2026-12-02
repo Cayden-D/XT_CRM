@@ -1,3 +1,4 @@
+import { albumManagerRoutes } from './routes/album-manager.js'
 import { ZodError } from 'zod'
 import Fastify from 'fastify'
 import type { FastifyError } from 'fastify'
@@ -78,6 +79,7 @@ export async function buildApp() {
   await app.register(productCollectionRoutes, { prefix: '/api/product-collections' })
   await app.register(aiRoutes, { prefix: '/api/ai' })
   await app.register(integration1688Routes, { prefix: '/api/integrations/1688' })
+  await app.register(albumManagerRoutes, { prefix: '/api/integrations/1688' })
   await app.register(performanceRoutes, { prefix: '/api/integrations/1688/performance' })
   await app.register(performanceAnalysisRoutes, { prefix: '/api/integrations/1688/performance' })
   await app.register(performanceKeywordRoutes, { prefix: '/api/integrations/1688/performance' })

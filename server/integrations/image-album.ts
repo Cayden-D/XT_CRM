@@ -156,11 +156,12 @@ const platformError = (data: Record<string, unknown>) => {
   if (OK_CODES.has(code) && (!message || OK_CODES.has(message))) return null
   return new IntegrationError(code && !OK_CODES.has(code) ? code : 'ALBUM_ERROR', `1688 相册接口返回错误：${message || code}`, 502)
 }
-async function withAlbumLock<T>(connectionId: string, action: (client: PoolClient) => Promise<T>) {
+export async function withAlbumLock<T>(connectionId: string, action: (client: PoolClient) => Promise<T>, wait=true) {
   const client = await db.connect()
   try {
     await client.query('BEGIN')
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`photobank-album:${connectionId}`])
+    if(wait)await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`photobank-album:${connectionId}`])
+    else if(!(await client.query('SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked',[`photobank-album:${connectionId}`])).rows[0]?.locked)throw new IntegrationError('ALBUM_BUSY','该店铺相册正在处理其他操作，请稍后重试。',409)
     const result = await action(client)
     await client.query('COMMIT')
     return result
@@ -173,7 +174,7 @@ async function chosenAlbum(client: PoolClient | typeof db, ctx: AlbumContext, co
   return (await client.query<ChosenAlbum>('SELECT album_id,rollover_pending FROM integration_1688_album_settings WHERE connection_id=$1 AND tenant_id=$2', [connectionId, ctx.tenantId])).rows[0]
 }
 
-async function saveChosenAlbum(client: PoolClient, ctx: AlbumContext, connectionId: string, albumId: string, rolloverPending = false) {
+export async function saveChosenAlbum(client: PoolClient, ctx: AlbumContext, connectionId: string, albumId: string, rolloverPending = false) {
   const { rows } = await client.query<ChosenAlbum>(`INSERT INTO integration_1688_album_settings AS current(connection_id,tenant_id,album_id,updated_by,rollover_pending)
     VALUES($1,$2,$3,$4,$5)
     ON CONFLICT(connection_id) DO UPDATE SET album_id=excluded.album_id,updated_by=excluded.updated_by,updated_at=now(),

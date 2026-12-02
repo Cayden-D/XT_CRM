@@ -17,10 +17,10 @@ export type Grant = {
 }
 type Connection = {
   id: string; tenant_id: string; app_key: string; ali_id: string; member_id: string | null;
-  token_ciphertext: string; access_expires_at: Date; refresh_expires_at: Date | null;
+  token_ciphertext: string; authorization_type: 'oauth'|'console_token'; access_expires_at: Date|null; refresh_expires_at: Date | null;
   status: 'connected' | 'reauthorize' | 'disabled';
 }
-export const publicConnectionColumns = 'id,app_key,ali_id,member_id,login_id,display_name,access_expires_at,refresh_expires_at,status,member_capability,last_tested_at,last_refreshed_at,created_at,updated_at'
+export const publicConnectionColumns = 'id,app_key,ali_id,member_id,login_id,display_name,authorization_type,access_expires_at,refresh_expires_at,status,member_capability,last_tested_at,last_refreshed_at,created_at,updated_at'
 export const publicPerfConnectionColumns = `${publicConnectionColumns},account_role,main_login_id,sub_account_count,history_days`
 export const stateHash = (value: string) => createHash('sha256').update(value).digest('hex')
 
@@ -162,8 +162,10 @@ export async function gateway(path: string, params: Record<string, string>, imag
 
 export async function uploadPhoto(id: string, tenantId: string, actorId: string, albumId: string, name: string, bytes: Uint8Array, type: string, requestId: string) {
   const started = Date.now()
+  let tokenVersion:string|undefined
   try {
-    const { grant } = await connectionToken(id, tenantId, actorId)
+    const { grant,connection } = await connectionToken(id, tenantId, actorId)
+    tokenVersion=connection.token_ciphertext
     const credentials = appCredentials()
     const path = `param2/1/com.alibaba.product/alibaba.photobank.photo.add/${credentials.appKey}`
     const params = { albumID: albumId, name, webSite: '1688', access_token: grant.access_token, _aop_timestamp: String(Date.now()) }
@@ -171,7 +173,7 @@ export async function uploadPhoto(id: string, tenantId: string, actorId: string,
     await recordOperation(tenantId, id, actorId, 'alibaba.photobank.photo.add', started, undefined, requestId)
     const nested=response.result && typeof response.result==='object' ? response.result as Record<string,unknown> : null
     return response.image ?? nested?.image
-  } catch (error) { await recordOperation(tenantId, id, actorId, 'alibaba.photobank.photo.add', started, error, requestId); throw error }
+  } catch (error) { await markConsoleTokenRejected(id,tenantId,'product',error,tokenVersion); await recordOperation(tenantId, id, actorId, 'alibaba.photobank.photo.add', started, error, requestId); throw error }
 }
 
 export async function getGrant(params: { code: string } | { refreshToken: string }, purpose: AppPurpose = 'product'): Promise<Grant> {
@@ -187,20 +189,20 @@ export async function getGrant(params: { code: string } | { refreshToken: string
   return grant
 }
 
-export async function saveConnection(tenantId: string, actorId: string, grant: Grant, obtainedAt = Date.now(), purpose: AppPurpose = 'product') {
+export async function saveConnection(tenantId: string, actorId: string, grant: Grant, obtainedAt = Date.now(), purpose: AppPurpose = 'product', authorizationType:'oauth'|'console_token'='oauth') {
   const credentials = appCredentials(purpose)
   const table = connectionTables[purpose]
   const aliId = String(grant.aliId || '')
-  if (!aliId || !grant.access_token || !Number.isFinite(Number(grant.expires_in)) || Number(grant.expires_in) <= 0) throw new IntegrationError('IDENTITY_MISSING', '授权结果缺少平台账号身份或有效期。', 400)
+  if (!aliId || !grant.access_token || (authorizationType==='oauth'&&(!Number.isFinite(Number(grant.expires_in)) || Number(grant.expires_in) <= 0))) throw new IntegrationError('IDENTITY_MISSING', '授权结果缺少平台账号身份或有效期。', 400)
   const ciphertext = await encryptGrant(grant)
-  const expiry = new Date(obtainedAt + Number(grant.expires_in) * 1000)
-  if (expiry.getTime() <= Date.now()) throw new IntegrationError('TOKEN_EXPIRED', '导入的访问令牌已过期，请重新授权。', 409)
-  const result = await db.query(`INSERT INTO ${table}(tenant_id,app_key,ali_id,member_id,login_id,display_name,token_ciphertext,access_expires_at,refresh_expires_at,created_by)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-    ON CONFLICT(app_key,ali_id) DO UPDATE SET member_id=excluded.member_id,login_id=excluded.login_id,display_name=excluded.display_name,token_ciphertext=excluded.token_ciphertext,access_expires_at=excluded.access_expires_at,refresh_expires_at=excluded.refresh_expires_at,status='connected',member_capability='unknown',${purpose === 'performance' ? "account_role='unknown'," : ''}updated_at=now()
+  const expiry = authorizationType==='console_token'?null:new Date(obtainedAt + Number(grant.expires_in) * 1000)
+  if (expiry && expiry.getTime() <= Date.now()) throw new IntegrationError('TOKEN_EXPIRED', '导入的访问令牌已过期，请重新授权。', 409)
+  const result = await db.query(`INSERT INTO ${table}(tenant_id,app_key,ali_id,member_id,login_id,display_name,token_ciphertext,access_expires_at,refresh_expires_at,created_by,authorization_type)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+    ON CONFLICT(app_key,ali_id) DO UPDATE SET member_id=excluded.member_id,login_id=excluded.login_id,display_name=excluded.display_name,token_ciphertext=excluded.token_ciphertext,access_expires_at=excluded.access_expires_at,refresh_expires_at=excluded.refresh_expires_at,authorization_type=excluded.authorization_type,status='connected',member_capability='unknown',${purpose === 'performance' ? "account_role='unknown'," : ''}updated_at=now()
     WHERE ${table}.tenant_id=excluded.tenant_id
     RETURNING ${purpose === 'performance' ? publicPerfConnectionColumns : publicConnectionColumns}`,
-  [tenantId, credentials.appKey, aliId, grant.memberId || null, grant.resource_owner || null, grant.resource_owner || grant.memberId || aliId, ciphertext, expiry, parseRefreshExpiry(grant.refresh_token_timeout), actorId])
+  [tenantId, credentials.appKey, aliId, grant.memberId || null, grant.resource_owner || null, grant.resource_owner || grant.memberId || aliId, ciphertext, expiry, authorizationType==='console_token'?null:parseRefreshExpiry(grant.refresh_token_timeout), actorId, authorizationType])
   if (!result.rows[0]) throw new IntegrationError('ALREADY_BOUND', '该 1688 账号已绑定其他租户。', 409)
   return result.rows[0]
 }
@@ -225,7 +227,12 @@ export async function connectionToken(id: string, tenantId: string, actorId: str
     if (connection.app_key !== appCredentials(purpose).appKey) throw new IntegrationError('APP_MISMATCH', '连接属于其他应用，请重新授权。', 409)
     if (connection.status !== 'connected') throw new IntegrationError('CONNECTION_INACTIVE', '连接已停用或需要重新授权。', 409)
     let grant = await decryptGrant(connection.token_ciphertext)
-    if (force || connection.access_expires_at.getTime() <= Date.now() + 120_000) {
+    if(connection.authorization_type==='console_token'){
+      if(force)throw new IntegrationError('CONSOLE_TOKEN_REFRESH','控制台 Token 无需 OAuth 刷新，请在控制台刷新后使用“更新 Token”。',409)
+      await client.query('COMMIT')
+      return {connection,grant}
+    }
+    if (force || connection.access_expires_at!.getTime() <= Date.now() + 120_000) {
       refreshAttempted = true
       if (!grant.refresh_token || (connection.refresh_expires_at && connection.refresh_expires_at.getTime() <= Date.now())) {
         await client.query(`UPDATE ${table} SET status='reauthorize',updated_at=now() WHERE id=$1`, [id])
@@ -262,8 +269,10 @@ export async function connectionToken(id: string, tenantId: string, actorId: str
 
 export async function testMember(id: string, tenantId: string, actorId: string, requestId?: string) {
   const started = Date.now()
+  let tokenVersion:string|undefined
   try {
-    const { grant } = await connectionToken(id, tenantId, actorId)
+    const { grant,connection } = await connectionToken(id, tenantId, actorId)
+    tokenVersion=connection.token_ciphertext
     const credentials = appCredentials()
     const path = `param2/1/com.alibaba.account/alibaba.account.basic/${credentials.appKey}`
     const params = { access_token: grant.access_token, _aop_timestamp: String(Date.now()) }
@@ -276,6 +285,7 @@ export async function testMember(id: string, tenantId: string, actorId: string, 
     await recordOperation(tenantId, id, actorId, 'alibaba.account.basic', started, undefined, requestId)
     return { verified: true }
   } catch (error) {
+    await markConsoleTokenRejected(id,tenantId,'product',error,tokenVersion)
     const permissionDenied = error instanceof IntegrationError && /permission|unauthor|accessdenied|^401$|^403$/i.test(error.code)
     await db.query("UPDATE integration_1688_connections SET member_capability=CASE WHEN $3 THEN 'unavailable' ELSE member_capability END,last_tested_at=now() WHERE id=$1 AND tenant_id=$2", [id, tenantId, permissionDenied])
     await recordOperation(tenantId, id, actorId, 'alibaba.account.basic', started, error, requestId)
@@ -284,11 +294,13 @@ export async function testMember(id: string, tenantId: string, actorId: string, 
 }
 
 export async function callProductApi(id: string, tenantId: string, actorId: string, name: string, input: Record<string, unknown>, requestId?: string) {
-  const allowed = ['alibaba.product.delete','alibaba.product.list.get','alibaba.product.get','alibaba.category.searchByKeyword','alibaba.category.get','alibaba.new.product.getSchema','alibaba.new.product.getSubSchema','alibaba.new.product.add','alibaba.product.modifyStock','alibaba.photobank.album.getList','alibaba.photobank.album.getProfile','alibaba.photobank.album.add']
+  const allowed = ['alibaba.product.delete','alibaba.product.list.get','alibaba.product.get','alibaba.category.searchByKeyword','alibaba.category.get','alibaba.new.product.getSchema','alibaba.new.product.getSubSchema','alibaba.new.product.add','alibaba.product.modifyStock','alibaba.photobank.album.getList','alibaba.photobank.album.getProfile','alibaba.photobank.album.add','alibaba.photobank.album.delete','alibaba.photobank.photo.getList','alibaba.photobank.photo.delete']
   if (!allowed.includes(name)) throw new IntegrationError('API_NOT_SUPPORTED', '该接口尚未接入。', 400)
   const started = Date.now()
+  let tokenVersion:string|undefined
   try {
-    const { grant } = await connectionToken(id, tenantId, actorId)
+    const { grant,connection } = await connectionToken(id, tenantId, actorId)
+    tokenVersion=connection.token_ciphertext
     const credentials = appCredentials()
     const path = `param2/1/com.alibaba.product/${name}/${credentials.appKey}`
     const params: Record<string, string> = { access_token: grant.access_token, _aop_timestamp: String(Date.now()) }
@@ -303,6 +315,7 @@ export async function callProductApi(id: string, tenantId: string, actorId: stri
     await recordOperation(tenantId, id, actorId, name, started, undefined, requestId)
     return result
   } catch (error) {
+    await markConsoleTokenRejected(id,tenantId,'product',error,tokenVersion)
     await recordOperation(tenantId, id, actorId, name, started, error, requestId)
     throw error
   }
@@ -316,4 +329,11 @@ export function parseBusinessData(response: Record<string, unknown>) {
   }
   if (data && typeof data === 'object') return data as Record<string, unknown>
   throw new IntegrationError('EMPTY_SCHEMA', '平台没有返回商品规则。')
+}
+
+/** Only explicit credential rejection changes authorization state; endpoint permission failures stay visible separately. */
+export async function markConsoleTokenRejected(id:string,tenantId:string,purpose:AppPurpose,error:unknown,tokenVersion?:string){
+  if(!tokenVersion||!(error instanceof IntegrationError)||!/^401$|invalid.*(?:access_)?token|(?:access_)?token.*(?:expired|invalid)/i.test(error.code))return
+  const table=purpose==='performance'?'integration_1688_perf_connections':'integration_1688_connections'
+  await db.query(`UPDATE ${table} SET status='reauthorize',updated_at=now() WHERE id=$1 AND tenant_id=$2 AND authorization_type='console_token' AND token_ciphertext=$3`,[id,tenantId,tokenVersion])
 }

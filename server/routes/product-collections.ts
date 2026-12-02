@@ -9,6 +9,8 @@ import { adjustedCollectorPrices } from '../integrations/collector-pricing.js'
 import { collectionQueueMessage, IntegrationError } from '../integrations/1688.js'
 import { collectorExtensionZip } from '../integrations/collector-extension.js'
 import { saveCollectedPackage } from '../integrations/product-attributes.js'
+import { enqueueCollectedProduct, recoverCollectionQueue } from '../integrations/1688-collection-queue.js'
+import { cancelQueuedCollection } from '../integrations/collection-queue-controls.js'
 import { collectedSkuAttributes } from '../integrations/1688-collected-skus.js'
 
 const idSchema=z.object({id:z.string().uuid()})
@@ -117,6 +119,7 @@ export async function productCollectionRoutes(app:FastifyInstance){
   // Paginated card list with stage counts; only the columns the cards need (raw snapshots stay in the detail endpoint).
   app.get('/',{preHandler:requirePermission('collection:read')},async(request,reply)=>{
     const input=listSchema.safeParse(request.query);if(!input.success)return reply.code(400).send({error:'VALIDATION_ERROR'})
+    await recoverCollectionQueue(request.authUser.tenantId)
     const {search,source,status,stage,page,pageSize}=input.data
     const values:unknown[]=[request.authUser.tenantId];const where=['cp.tenant_id=$1']
     if(search){values.push(`%${search.replace(/[\\%_]/g,m=>`\\${m}`)}%`);where.push(`(cp.title ILIKE $${values.length} OR cp.source_product_id ILIKE $${values.length})`)}
@@ -139,21 +142,22 @@ export async function productCollectionRoutes(app:FastifyInstance){
     return{data:rows.map(({total_count:_t,...row})=>({...row,queue_message:collectionQueueMessage(row.queue_message)})),total,page,pageSize,facets}
   })
 
-  app.get('/:id',{preHandler:requirePermission('collection:read')},async(request,reply)=>{const id=idSchema.safeParse(request.params);if(!id.success)return reply.code(400).send({error:'VALIDATION_ERROR'});const product=(await db.query('SELECT cp.*,q.status AS queue_status,q.message AS queue_message FROM collected_products cp LEFT JOIN LATERAL (SELECT status,message FROM integration_1688_collection_queue_jobs WHERE collected_product_id=cp.id ORDER BY created_at DESC LIMIT 1) q ON true WHERE cp.id=$1 AND cp.tenant_id=$2',[id.data.id,request.authUser.tenantId])).rows[0];if(!product)return reply.code(404).send({error:'NOT_FOUND'});const variants=await db.query('SELECT * FROM collected_product_variants WHERE collected_product_id=$1 ORDER BY position',[id.data.id]);return{data:{product:{...product,queue_message:collectionQueueMessage(product.queue_message)},variants:variants.rows}}})
+  app.get('/:id',{preHandler:requirePermission('collection:read')},async(request,reply)=>{const id=idSchema.safeParse(request.params);if(!id.success)return reply.code(400).send({error:'VALIDATION_ERROR'});await recoverCollectionQueue(request.authUser.tenantId);const product=(await db.query('SELECT cp.*,q.status AS queue_status,q.message AS queue_message FROM collected_products cp LEFT JOIN LATERAL (SELECT status,message FROM integration_1688_collection_queue_jobs WHERE collected_product_id=cp.id ORDER BY created_at DESC LIMIT 1) q ON true WHERE cp.id=$1 AND cp.tenant_id=$2',[id.data.id,request.authUser.tenantId])).rows[0];if(!product)return reply.code(404).send({error:'NOT_FOUND'});const variants=await db.query('SELECT * FROM collected_product_variants WHERE collected_product_id=$1 ORDER BY position',[id.data.id]);return{data:{product:{...product,queue_message:collectionQueueMessage(product.queue_message)},variants:variants.rows}}})
 
   app.delete('/:id',{preHandler:requirePermission('collection:delete')},async(request,reply)=>{
     const id=idSchema.safeParse(request.params)
     if(!id.success)return reply.code(400).send({error:'VALIDATION_ERROR'})
+    await recoverCollectionQueue(request.authUser.tenantId)
     const client=await db.connect()
     try{
       await client.query('BEGIN')
       const source=(await client.query('SELECT id,title FROM collected_products WHERE id=$1 AND tenant_id=$2 FOR UPDATE',[id.data.id,request.authUser.tenantId])).rows[0]
       if(!source){await client.query('ROLLBACK');return reply.code(404).send({error:'NOT_FOUND'})}
-      if((await client.query("SELECT 1 FROM integration_1688_collection_queue_jobs WHERE collected_product_id=$1 AND status IN ('queued','processing','unknown')",[source.id])).rows.length){await client.query('ROLLBACK');return reply.code(409).send({error:'QUEUE_ACTIVE',message:'队列任务仍在执行或结果待核对，不能删除采集记录。'})}
+      await cancelQueuedCollection(client,request.authUser.tenantId,source.id)
       await client.query('DELETE FROM collected_products WHERE id=$1',[source.id])
       await client.query(`INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,before_data,request_id)VALUES($1,$2,'collection.delete','collected_product',$3,$4,$5)`,[request.authUser.tenantId,request.authUser.sub,source.id,JSON.stringify(source),request.id])
       await client.query('COMMIT');return reply.code(204).send()
-    }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
+    }catch(error){await client.query('ROLLBACK');if(error instanceof IntegrationError)return reply.code(error.statusCode).send({error:error.code,message:error.message});throw error}finally{client.release()}
   })
 
   app.post('/import',async(request,reply)=>{
@@ -205,7 +209,7 @@ export async function productCollectionRoutes(app:FastifyInstance){
           source_collected_at=excluded.source_collected_at,raw_data=excluded.raw_data,collector_mode=excluded.collector_mode,
           collector_version=excluded.collector_version,collected_by=excluded.collected_by,target_connection_id=excluded.target_connection_id,
           use_default_listing_shop=excluded.use_default_listing_shop,price_adjustment_percent=excluded.price_adjustment_percent,collected_at=now(),updated_at=now()
-        RETURNING id,title,collected_at`,[tenantId,d.source,d.sourceProductId,d.sourceUrl,d.title,d.mainImageUrl,JSON.stringify(d.galleryImages),
+        RETURNING id,title,collected_at,updated_at`,[tenantId,d.source,d.sourceProductId,d.sourceUrl,d.title,d.mainImageUrl,JSON.stringify(d.galleryImages),
         JSON.stringify(d.detailImages),d.videoUrl,d.descriptionUrl,d.currency,min,max,JSON.stringify(attributes),JSON.stringify(d.skuProps),d.sellerName,
         d.sellerId,d.categoryPath,d.sourceCategoryId,JSON.stringify(d.sourceCategoryAttributes),JSON.stringify(d.tags),d.collectorNote,d.sourceCollectedAt,
         JSON.stringify(d.rawData),d.collectorMode,d.collectorVersion,identity.user_id,target,useDefault,percent])).rows[0]
@@ -217,10 +221,14 @@ export async function productCollectionRoutes(app:FastifyInstance){
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
         [tenantId,product.id,position,v.externalSkuId,v.label,JSON.stringify(v.attributes),v.imageUrl,priceText,price,v.stockText,v.stock,JSON.stringify(v.rawData)])
       }
+      // Re-uploading an unpublished failed/cancelled source is an explicit new attempt, even if its category is unchanged.
+      if(priorJob&&['blocked','failed','cancelled'].includes(priorJob.status)&&(target||useDefault)){
+        await enqueueCollectedProduct(client,{id:product.id,source:d.source,tenant_id:tenantId,target_connection_id:target,updated_at:product.updated_at},identity.user_id,true)
+      }
       const queued=(await client.query(`SELECT j.connection_id,c.display_name FROM integration_1688_collection_queue_jobs j
         JOIN integration_1688_connections c ON c.id=j.connection_id AND c.tenant_id=j.tenant_id
         WHERE j.collected_product_id=$1 AND j.status='queued'`,[product.id])).rows[0]
-      if(target&&!priorJob&&!queued)throw new IntegrationError('COLLECTOR_SHOP_UNAVAILABLE','目标店铺刚刚关闭自动上架，请重新选择。',409)
+      if(target&&!queued)throw new IntegrationError('COLLECTOR_SHOP_UNAVAILABLE','目标店铺刚刚关闭自动上架，请重新选择。',409)
       await client.query(`INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,after_data,request_id)
         VALUES($1,$2,'collection.import','collected_product',$3,$4,$5)`,
       [tenantId,identity.user_id,product.id,JSON.stringify({source:d.source,sourceProductId:d.sourceProductId,title:d.title,variantCount:d.variants.length,

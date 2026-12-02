@@ -1,3 +1,4 @@
+import ConsoleTokenAuthorization from './ConsoleTokenAuthorization'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { rememberAuthorization } from './OAuthReturn'
 import { AgentsView, ComparisonView, HourlyView } from './PerformanceReports'
@@ -41,6 +42,7 @@ function Modal({title,children,close}:{title:string;children:ReactNode;close:()=
 }
 
 export default function PerformancePage({user,view}:{user:SessionUser;view:View}) {
+  const [tokenConnection,setTokenConnection]=useState<{id:string;name:string}|null|undefined>()
   const [shop,setShop]=useState(''),[range,setRange]=useState(()=>presetRange('7d')),[preset,setPreset]=useState<Preset|'custom'>('7d')
   useAiFocusPart({ connectionId: shop || undefined, view })
   const [connections,setConnections]=useState<PerformanceConnection[]>([]),[configured,setConfigured]=useState(false)
@@ -91,15 +93,16 @@ export default function PerformancePage({user,view}:{user:SessionUser;view:View}
     {view==='coaching'&&!loading&&shop&&<AgentCoachingView user={user} connectionId={shop} setError={setError}/>}
     {reportViews.includes(view)&&view!=='coaching'&&!loading&&shop&&(view==='comparison'?<ComparisonView connectionId={shop} from={range.from} to={range.to} setError={setError}/>:view==='hourly'?<HourlyView connectionId={shop} from={range.from} to={range.to} setError={setError}/>:view==='kpi'?<KpiView connectionId={shop} from={range.from} to={range.to} canManage={canManage} setError={setError} setNotice={setNotice}/>:view==='favorites'?<FavoritesView connectionId={shop} from={range.from} to={range.to} setError={setError} setNotice={setNotice}/>:view==='payroll'?<PayrollView connectionId={shop} canManage={canPayroll} setError={setError} setNotice={setNotice}/>:view==='chats'?<ChatAnalysisView connectionId={shop} from={range.from} to={range.to} setError={setError}/>:view==='quality'?<QualityView connectionId={shop} from={range.from} to={range.to} setError={setError}/>:view==='keywords'?<KeywordsView connectionId={shop} from={range.from} to={range.to} canManage={canManage} setError={setError} setNotice={setNotice}/>:view==='orders'?<OrdersView connectionId={shop} from={range.from} to={range.to} setError={setError}/>:<AgentsView connectionId={shop} canManage={canManage} canPayroll={canPayroll} setError={setError} setNotice={setNotice}/>)}
     {view==='connections'&&<div className="shop-controlbar"><span/><div className="shop-commandbar">
+      {canManage&&<button className="shop-button" disabled={!configured||Boolean(busy)} onClick={()=>setTokenConnection(null)} aria-label="绩效应用 Token 授权">Token 授权</button>}
       {canManage&&<button className="shop-button primary" disabled={!configured||Boolean(busy)} onClick={()=>void authorize()}><Link2 size={16}/>授权绩效应用</button>}
     </div></div>}
     {loading?<div className="shop-empty"><LoaderCircle size={26} className="spin"/><p>正在读取…</p></div>:!reportViews.includes(view)&&<>
       {view==='connections'&&<div className="shop-table-scroll"><table className="shop-table"><thead><tr><th>店铺</th><th>状态</th><th>账号</th><th>授权到期</th><th/></tr></thead><tbody>{connections.map(c=><tr key={c.id}>
         <td><strong>{c.display_name}</strong><small>{c.login_id||c.member_id}</small></td><td><Status value={c.status}/></td><td><Status value={c.account_role}/></td>
-        <td>{time(c.refresh_expires_at??c.access_expires_at)}</td>
+        <td>{c.authorization_type==='console_token'?'控制台 Token · 平台管理有效期':time(c.refresh_expires_at??c.access_expires_at)}</td>
         <td><div className="shop-row-actions conn-actions">{canManage&&(c.status==='disabled'?<button title="删除这个连接" aria-label={`删除 ${c.display_name}`} disabled={Boolean(busy)} onClick={()=>setRemove(c)}>删除</button>:<>
           {c.status==='connected'&&<button title="验证主账号与子账号接口" aria-label={`验证 ${c.display_name}`} disabled={Boolean(busy)} onClick={()=>void action(c.id,()=>testPerformanceConnection(c.id),'绩效应用验证成功')}>验证</button>}
-          {c.status==='connected'&&<button title="刷新访问令牌" aria-label={`刷新 ${c.display_name}`} disabled={Boolean(busy)} onClick={()=>void action(c.id,()=>refreshPerformanceToken(c.id),'访问令牌已刷新')}>刷新</button>}
+          {c.authorization_type==='console_token'?<button title="更新控制台 Token" aria-label={`更新 ${c.display_name} Token`} disabled={Boolean(busy)} onClick={()=>setTokenConnection({id:c.id,name:c.display_name})}>更新 Token</button>:c.status==='connected'&&<button title="刷新访问令牌" aria-label={`刷新 ${c.display_name}`} disabled={Boolean(busy)} onClick={()=>void action(c.id,()=>refreshPerformanceToken(c.id),'访问令牌已刷新')}>刷新</button>}
           <button title="停止同步；停用后可删除" aria-label={`停用 ${c.display_name}`} disabled={Boolean(busy)} onClick={()=>setDisable(c)}>停用</button></>)}</div></td></tr>)}</tbody></table>{!connections.length&&<div className="shop-empty"><Store size={28}/><p>{configured?"还没有授权":"服务器尚未配置绩效应用"}</p></div>}</div>}
       {view==='settings'&&settings&&<section className="shop-comparison publish-template-settings" aria-label="指标口径">
         <h3 className="settings-heading">指标口径</h3>
@@ -127,6 +130,7 @@ export default function PerformancePage({user,view}:{user:SessionUser;view:View}
       {view==='operations'&&<div className="shop-table-scroll"><table className="shop-table"><thead><tr><th>时间</th><th>店铺</th><th>接口 / 操作</th><th>结果</th><th>错误码</th><th>耗时</th></tr></thead><tbody>{operations.map(item=><tr key={item.id}><td>{time(item.created_at)}</td><td>{item.display_name||'—'}</td><td><code>{item.api_name}</code></td><td><Status value={item.outcome}/></td><td>{item.error_code||'—'}</td><td>{item.duration_ms} ms</td></tr>)}</tbody></table>{!operations.length&&<div className="shop-empty"><Store size={28}/><p>暂无调用记录</p></div>}</div>}
     </>}
     {view==='operations'&&<div className="shop-pagination"><button className="shop-icon" title="上一页" disabled={loading||page===1} onClick={()=>setPage(p=>p-1)}><ChevronLeft size={17}/></button><span>第 {page} 页</span><button className="shop-icon" title="下一页" disabled={loading||operations.length<50} onClick={()=>setPage(p=>p+1)}><ChevronRight size={17}/></button></div>}
+    {tokenConnection!==undefined&&<ConsoleTokenAuthorization purpose="performance" connection={tokenConnection} close={()=>setTokenConnection(undefined)} saved={()=>{setTokenConnection(undefined);setNotice('绩效应用 Token 授权已完成');void load()}}/>}
     {remove&&<ConnectionDelete name={remove.display_name} account={remove.login_id||remove.member_id} close={()=>setRemove(null)} done={()=>{setRemove(null);setNotice('绩效应用连接已删除');void load()}} remove={()=>deletePerformanceConnection(remove.id)}
       impact={async()=>{const u=(await getPerformanceConnectionUsage(remove.id)).data,kept=[u.followups&&`${u.followups} 条跟进记录`,u.attachments&&`${u.attachments} 个客户附件`,u.locked_payrolls&&`${u.locked_payrolls} 期已锁定工资单`].filter(Boolean)
         return{blocked:kept.length?`这个店铺有 ${kept.join('、')}，需要保留，不能删除；保持停用即可。`:null,
