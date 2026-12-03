@@ -29,7 +29,7 @@ try{
   if(url.pathname.endsWith('/authorizations/token')){
    assert.equal(purpose,'product','performance never posts a console Token')
    assert.equal(req.method(),'POST');assert.ok(!url.search);const data=req.postDataJSON();writes.push({purpose,...data})
-   if(fail){fail=false;return reply({error:'TOKEN_AUTH_FAILED',message:'Token 验证失败，请核对控制台授权状态。'},400)}
+   if(fail){fail=false;return reply({error:'TOKEN_SIGNATURE_INVALID',message:'平台签名校验失败（平台代码：401）',details:{requestId:'fixture-token-diagnostic',stage:'verify',code:'TOKEN_SIGNATURE_INVALID'}},400)}
    const row={id:data.connectionId??randomUUID(),display_name:`${purpose==='product'?'商品':'绩效'}测试店铺`,member_id:'fixture',ali_id:'123456789',login_id:'fixture',authorization_type:'console_token',status:'connected',account_role:'main',access_expires_at:null,refresh_expires_at:null}
    rows[purpose]=[row];return reply({data:row},201)
   }
@@ -54,7 +54,13 @@ try{
  await dialog.getByRole('button',{name:'验证并授权',exact:true}).focus();await page.keyboard.press('Tab')
  assert.equal(await dialog.getByRole('button',{name:'关闭 Token 授权',exact:true}).evaluate(e=>e===document.activeElement),true,'keyboard focus remains in the dialog')
  fail=true;await dialog.getByRole('button',{name:'验证并授权',exact:true}).click();await dialog.getByRole('alert').waitFor()
+ assert.match(await dialog.getByRole('alert').innerText(),/签名校验失败.*401/);await dialog.getByText(/诊断编号：fixture-token-diagnostic/).waitFor()
  assert.equal(await token.inputValue(),'console-ui-secret-fixture-11111','validation failure retains input only in the form for retry')
+ for(const width of [320,1440]){
+  await page.setViewportSize({width,height:1000});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false)
+  await page.screenshot({path:`${output}/authorization-error-${width}.png`})
+ }
+
  await dialog.getByRole('button',{name:'验证并授权',exact:true}).click();await dialog.waitFor({state:'hidden'})
  await page.getByText('商品测试店铺',{exact:true}).waitFor()
  assert.ok(!(await page.locator('body').innerText()).includes('console-ui-secret-fixture-11111'))

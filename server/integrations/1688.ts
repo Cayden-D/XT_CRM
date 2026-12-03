@@ -1,3 +1,4 @@
+import { gatewayFailure, safeGatewayCode, type GatewayFailure } from './1688-gateway-diagnostics.js'
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { config } from '../config.js'
@@ -8,7 +9,7 @@ const json = JSONbigFactory({ storeAsString: true, protoAction: 'error', constru
 export const parsePlatformJson = (value: string): Record<string, any> => json.parse(value)
 
 export class IntegrationError extends Error {
-  constructor(public code: string, message: string, public statusCode = 502, public detail?: string) { super(message) }
+  constructor(public code: string, message: string, public statusCode = 502, public detail?: string, public gatewayFailure?: GatewayFailure) { super(message) }
 }
 
 export type Grant = {
@@ -133,13 +134,15 @@ export async function gateway(path: string, params: Record<string, string>, imag
     .flatMap(value=>typeof value==='string'||typeof value==='number'?[String(value).trim()]:[]) : []
   const code = photoUpload
     ? photoCodes.find(value=>Object.hasOwn(photoUploadErrors,value)) ?? photoCodes.find(value=>!/^(?:0|success)?$/i.test(value))
-    : data.error_code ?? data.errorCode ?? nested.errorCode ?? nested.error_code ?? (typeof data.error === 'string' ? data.error : undefined)
+    : data.error_code ?? data.errorCode ?? nested.errorCode ?? nested.error_code ?? data.errCode ?? nested.errCode ?? (typeof data.error === 'string' ? data.error : undefined)
   if (!response.ok || (code && code !== '0' && code !== 0) || data.success === false || data.success === 'false' || nested.success === false || nested.success === 'false') {
-    const safeCode = String(code || nested.bizCode || response.status).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 100)
+    const secrets = [params.access_token,params.client_secret,params.refresh_token,config.ALI1688_APP_SECRET,config.ALI1688_PERFORMANCE_APP_SECRET].filter((v):v is string=>typeof v==='string')
+    const safeCode = safeGatewayCode(code || nested.bizCode || response.status,secrets)
+    const failure = gatewayFailure(safeCode,data,secrets)
     const photoMessage=photoUpload?photoUploadErrorMessage(safeCode):null
     if(photoMessage)throw new IntegrationError(safeCode,photoMessage,safeCode==='35'||safeCode==='36'?429:400)
     if(safeCode==='CHK_LOGISTICS_ITEM_NUM_ERROR')throw new IntegrationError(safeCode,'1688 件重尺校验未通过（CHK_LOGISTICS_ITEM_NUM_ERROR）：请核对物流件数及销售包装数据是否完整、符合平台规则。',400)
-    if(safeCode.startsWith('gw.Qos'))throw new IntegrationError(safeCode,`1688 平台限流或当日调用额度已用完（${safeCode}），已保存进度，额度恢复后自动继续。`,429)
+    if(safeCode.startsWith('gw.Qos'))throw new IntegrationError(safeCode,`1688 平台限流或当日调用额度已用完（${safeCode}），已保存进度，额度恢复后自动继续。`,429,undefined,'quota')
     // Publishing only: the reason is needed to correct the listing. Other endpoints keep the code alone (see OAuth above).
     const album=path.includes('alibaba.photobank.album.')
     if(path.includes('alibaba.new.product.add')||album){
@@ -154,7 +157,7 @@ export async function gateway(path: string, params: Record<string, string>, imag
       const answer=JSON.stringify(data).replace(/[\u0000-\u001f\u007f]/g,' ').slice(0,400)
       if(safeCode.startsWith('CHK_'))throw new IntegrationError(safeCode,`1688 校验未通过（${safeCode}），平台没有返回具体原因。平台原始返回：${answer}`,400,answer)
     }
-    throw new IntegrationError(safeCode, `1688 接口调用失败（${safeCode}），请检查接口权限或重新授权。`)
+    throw new IntegrationError(safeCode, `1688 接口调用失败（${safeCode}），请检查接口权限或重新授权。`,502,undefined,failure)
   }
   if (Array.isArray(data.result) && data.result.some((item: { result?: boolean }) => item.result === false)) throw new IntegrationError('PARTIAL_FAILURE', '平台报告部分商品处理失败，请重新读取状态后核对。')
   return data
@@ -333,7 +336,7 @@ export function parseBusinessData(response: Record<string, unknown>) {
 
 /** Only explicit credential rejection changes authorization state; endpoint permission failures stay visible separately. */
 export async function markConsoleTokenRejected(id:string,tenantId:string,purpose:AppPurpose,error:unknown,tokenVersion?:string){
-  if(!tokenVersion||!(error instanceof IntegrationError)||!/^401$|invalid.*(?:access_)?token|(?:access_)?token.*(?:expired|invalid)/i.test(error.code))return
+  if(!tokenVersion||!(error instanceof IntegrationError)||!(error.gatewayFailure==='token'||/invalid.*(?:access_)?token|(?:access_)?token.*(?:expired|invalid)/i.test(error.code)))return
   const table=purpose==='performance'?'integration_1688_perf_connections':'integration_1688_connections'
   await db.query(`UPDATE ${table} SET status='reauthorize',updated_at=now() WHERE id=$1 AND tenant_id=$2 AND authorization_type='console_token' AND token_ciphertext=$3`,[id,tenantId,tokenVersion])
 }
