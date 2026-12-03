@@ -12,7 +12,7 @@ try{
  browser=await chromium.launch({headless:true,channel:'chrome'})
  const page=await browser.newPage({viewport:{width:1440,height:1100}}),errors=[],writes=[],ids=[randomUUID(),randomUUID(),randomUUID()]
  let rows=[{id:ids[0],display_name:'本公司现货主店铺',ali_id:'123456789',status:'connected',authorization_type:'console_token'},{id:ids[1],display_name:'OEM 定制产品店铺',ali_id:'223456789',status:'reauthorize',authorization_type:'oauth'},{id:ids[2],display_name:'示例公司宠物用品有限公司',ali_id:'323456789',status:'disabled',authorization_type:'console_token'}]
- let protectedHistory=true,busyWork=false
+ let busyWork=false
  const base=`${process.env.CRM_UI_URL??'http://127.0.0.1:5178'}/${name}.html`
  page.on('pageerror',e=>errors.push(e.message))
  await page.route('**/api/**',async route=>{
@@ -22,13 +22,13 @@ try{
   const match=url.pathname.match(/\/connections\/([^/]+)(\/usage|\/disable)?$/)
   if(!match)throw new Error(`Unexpected API ${req.method()} ${url.pathname}`)
   const id=match[1],row=rows.find(r=>r.id===id);assert.ok(row)
-  if(match[2]==='/usage')return reply({data:{status:row.status,display_name:row.display_name,listings:0,bound:0,published:protectedHistory&&id===ids[2]?2:0,drafts:0,queue_jobs:0,agent_jobs:0,active_jobs:busyWork?1:0}})
+  if(match[2]==='/usage')return reply({data:{status:row.status,display_name:row.display_name,listings:0,bound:0,published:id===ids[2]?36:0,drafts:0,queue_jobs:0,agent_jobs:0,active_jobs:busyWork?1:0}})
   if(req.method()==='PATCH'){
    const body=req.postDataJSON();assert.deepEqual(Object.keys(body).sort(),['expectedName','name']);assert.equal(body.expectedName,row.display_name)
    writes.push({method:'rename',id});row.display_name=body.name;return reply({data:{id,display_name:row.display_name}})
   }
   if(match[2]==='/disable'){writes.push({method:'disable',id});row.status='disabled';return reply({data:{disabled:true}})}
-  if(req.method()==='DELETE'){assert.equal(row.status,'disabled');writes.push({method:'delete',id});rows=rows.filter(r=>r.id!==id);return reply({data:{deleted:true}})}
+  if(req.method()==='DELETE'){assert.deepEqual(req.postDataJSON(),{deletePublishedRecords:true});assert.equal(row.status,'disabled');writes.push({method:'delete',id});rows=rows.filter(r=>r.id!==id);return reply({data:{deleted:true}})}
   throw new Error(`Unexpected API ${req.method()} ${url.pathname}`)
  })
  await page.goto(base);await page.getByRole('button',{name:'修改 本公司现货主店铺 名称',exact:true}).waitFor()
@@ -61,9 +61,11 @@ try{
  assert.deepEqual(writes.slice(-2).map(w=>w.method),['disable','delete']);assert.ok(!rows.some(r=>r.id===ids[1]))
  await page.getByRole('button',{name:'删除 示例公司宠物用品有限公司',exact:true}).click()
  dialog=page.getByRole('dialog',{name:'删除店铺连接',exact:true})
- await dialog.getByText(/发布记录需要保留/).waitFor();assert.equal(await dialog.getByRole('button',{name:'删除连接',exact:true}).count(),0)
- await dialog.getByRole('button',{name:'知道了',exact:true}).click();await dialog.waitFor({state:'hidden'})
- protectedHistory=false;busyWork=true
+ await dialog.getByText('36 条本地发布记录（含平台商品 ID）',{exact:true}).waitFor();assert.equal(await dialog.getByRole('button',{name:'删除连接',exact:true}).isEnabled(),true)
+ assert.ok((await dialog.innerText()).includes('不会删除或下架 1688 平台上的商品'))
+ for(const width of [320,768,1024,1440]){await page.setViewportSize({width,height:1100});await page.screenshot({path:`${output}/delete-published-${width}.png`})}
+ await dialog.getByRole('button',{name:'取消',exact:true}).click();await dialog.waitFor({state:'hidden'})
+ busyWork=true
  await page.getByRole('button',{name:'删除 示例公司宠物用品有限公司',exact:true}).click()
  dialog=page.getByRole('dialog',{name:'删除店铺连接',exact:true})
  await dialog.getByText(/执行中或结果待核对/).waitFor();assert.equal(await dialog.getByRole('button',{name:'删除连接',exact:true}).count(),0)
@@ -75,5 +77,5 @@ try{
  await page.goto(`${base}?readonly=1`);await page.getByText('现货主店 · 自定义名称',{exact:true}).waitFor()
  assert.equal(await page.locator('.conn-actions button').count(),0);assert.equal(await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).count(),0)
  assert.deepEqual(errors,[])
- console.log(JSON.stringify({textButtonsFit:'ok',modalHeadingScoped:'ok',renameWithoutToken:'ok',deleteEntryVisible:'ok',disableBeforeDelete:'ok',publishedHistoryKept:'ok',busyWorkKept:'ok',readonly:'ok',responsive:'320/768/1024/1440',screenshots:output,livePlatformCalls:0}))
+ console.log(JSON.stringify({textButtonsFit:'ok',modalHeadingScoped:'ok',renameWithoutToken:'ok',deleteEntryVisible:'ok',disableBeforeDelete:'ok',publishedHistoryDeletion:'ok',busyWorkKept:'ok',readonly:'ok',responsive:'320/768/1024/1440',screenshots:output,livePlatformCalls:0}))
 }finally{await browser?.close();await Promise.all(paths.map(p=>rm(p,{force:true})))}

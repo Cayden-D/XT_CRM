@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { AlertCircle, LoaderCircle, Trash2, X } from 'lucide-react'
 
-export type DeleteImpact = { removes: string[]; blocked: string | null }
+export type DeleteImpact = { removes: string[]; blocked: string | null; preserves?:string }
 const message = (cause: unknown) => cause instanceof Error ? cause.message : '操作未完成，请稍后重试。'
 
 /**
@@ -30,9 +30,9 @@ export default function ConnectionDelete({ name, account, impact, remove, close,
         {data?.blocked && <p className="shop-local-error"><AlertCircle size={15} />{data.blocked}</p>}
         {data && !data.blocked && <>
           {disableFirst&&<p>确认后将先停用此连接，再删除系统内的店铺记录。</p>}
-          <p>删除后无法恢复。{data.removes.length ? '以下数据会一起删除，重新连接后需再次同步或创建：' : '这个连接没有关联数据。'}</p>
+          <p>删除后无法恢复。{data.removes.length ? '以下本地数据会一起删除：' : '这个连接没有关联数据。'}</p>
           {data.removes.length > 0 && <ul className="connection-delete-list">{data.removes.map(line => <li key={line}>{line}</li>)}</ul>}
-          <p className="shop-note">调用记录会保留；店铺在 1688 上的商品和订单不受影响。</p>
+          <p className="shop-note">{data.preserves??'调用记录会保留；店铺在 1688 上的商品和订单不受影响。'}</p>
         </>}
         {error && <p className="shop-local-error" role="alert"><AlertCircle size={15} />{error}</p>}
       </div>

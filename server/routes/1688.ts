@@ -269,15 +269,15 @@ export async function integration1688Routes(app: FastifyInstance) {
       return {data:row}
     }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
   })
-  // Removing a connection nobody uses (a duplicate authorization, a test shop). Only a disabled connection can go, and
-  // never one with products published through it: that history stays. Synced listings, unpublished drafts, queue and
-  // Agent jobs go with it (they can be synced or recreated); call logs and pictures are kept without the link.
+  // Delete the disabled connection and its local records, including published drafts when explicitly confirmed.
+  // This never calls the platform. System products, credit ledger and call logs remain; running/unknown jobs block it.
   app.get('/connections/:id/usage', { preHandler: requirePermission('integration:manage') }, async request => {
     const { id } = idSchema.parse(request.params)
     return { data: await connectionUsage(id, request.authUser.tenantId) }
   })
   app.delete('/connections/:id', { preHandler: requirePermission('integration:manage') }, async request => {
     const { id } = idSchema.parse(request.params)
+    const { deletePublishedRecords } = z.object({deletePublishedRecords:z.literal(true).optional()}).strict().parse(request.body??{})
     const client = await db.connect()
     try {
       await client.query('BEGIN')
@@ -287,12 +287,12 @@ export async function integration1688Routes(app: FastifyInstance) {
       const usage=await connectionUsage(id,request.authUser.tenantId,client)
       if(usage.status!=='disabled')throw new IntegrationError('CONNECTION_ACTIVE','请先停用这个店铺连接，再删除。',409)
       if(usage.active_jobs)throw new IntegrationError('CONNECTION_BUSY','店铺仍有执行中或结果待核对的任务，请先等待结束或核对结果后再删除。',409)
-      if(usage.published)throw new IntegrationError('CONNECTION_IN_USE',`这个店铺有 ${usage.published} 个通过本系统发布过的商品，发布记录需要保留，不能删除；保持停用即可。`,409)
-      await client.query("DELETE FROM integration_1688_publish_drafts WHERE connection_id=$1 AND tenant_id=$2 AND status<>'published' AND offer_id IS NULL", [id, request.authUser.tenantId])
+      if(usage.published&&!deletePublishedRecords)throw new IntegrationError('CONFIRM_PUBLISHED_DELETE',`这个店铺有 ${usage.published} 条本地发布记录，请在删除窗口确认一并删除。`,409)
+      await client.query('DELETE FROM integration_1688_publish_drafts WHERE connection_id=$1 AND tenant_id=$2', [id, request.authUser.tenantId])
       const removed = await client.query('DELETE FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2 AND status=\'disabled\' RETURNING id', [id, request.authUser.tenantId])
       if (!removed.rows.length) throw new IntegrationError('NOT_FOUND', '连接不存在或状态已变化，请刷新后重试。', 409)
       await client.query('INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,after_data,request_id)VALUES($1,$2,$3,$4,$5,$6,$7)',
-        [request.authUser.tenantId, request.authUser.sub, '1688.connection.delete', '1688_connection', id, JSON.stringify(usage), request.id])
+        [request.authUser.tenantId, request.authUser.sub, '1688.connection.delete', '1688_connection', id, JSON.stringify({...usage,deletePublishedRecords:Boolean(deletePublishedRecords)}), request.id])
       await client.query('COMMIT')
     } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
     return { data: { deleted: true } }

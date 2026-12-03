@@ -33,7 +33,7 @@ export const getShopConnections = () => request<{data:ShopConnection[];configure
 export const testShopConnection = (id:string) => post(`/connections/${id}/test`)
 export type ShopConnectionUsage = { status:string; display_name:string; active_jobs:number; listings:number; bound:number; published:number; drafts:number; queue_jobs:number; agent_jobs:number }
 export const getShopConnectionUsage = (id:string) => request<{data:ShopConnectionUsage}>(`${base}/connections/${id}/usage`)
-export const deleteShopConnection = (id:string) => request<{data:{deleted:boolean}}>(`${base}/connections/${id}`,{method:'DELETE'})
+export const deleteShopConnection = (id:string) => request<{data:{deleted:boolean}}>(`${base}/connections/${id}`,{method:'DELETE',body:JSON.stringify({deletePublishedRecords:true})})
 export const disableShopConnection = (id:string) => post(`/connections/${id}/disable`)
 export const renameShopConnection=(id:string,name:string,expectedName:string)=>request<{data:{id:string;display_name:string}}>(`${base}/connections/${id}`,{method:'PATCH',body:JSON.stringify({name,expectedName})})
 export type SyncWindow = { from:string|null; to:string }

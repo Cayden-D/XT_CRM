@@ -44,6 +44,7 @@ try {
   assert.equal((await call('POST', `${shopBase}/${spare.id}/disable`)).statusCode, 200)
   await db.query("UPDATE integration_1688_publish_drafts SET status='unknown' WHERE connection_id=$1",[spare.id])
   assert.equal((await call('DELETE',`${shopBase}/${spare.id}`)).json().error,'CONNECTION_BUSY')
+  assert.equal((await app.inject({method:'DELETE',url:`${shopBase}/${spare.id}`,headers:all,payload:{deletePublishedRecords:true}})).json().error,'CONNECTION_BUSY')
   await db.query("UPDATE integration_1688_publish_drafts SET status='draft' WHERE connection_id=$1",[spare.id])
   const draft=(await db.query('SELECT id FROM integration_1688_publish_drafts WHERE connection_id=$1',[spare.id])).rows[0]
   const agent=(await db.query("INSERT INTO integration_1688_agent_jobs(tenant_id,connection_id,draft_id,settings_revision,draft_revision,status)VALUES($1,$2,$3,1,1,'analyzing')RETURNING id",[tenant,spare.id,draft.id])).rows[0]
@@ -68,13 +69,33 @@ try {
   assert.equal((await db.query('SELECT count(*)::int AS n FROM integration_1688_listings WHERE connection_id=$1', [spare.id])).rows[0].n, 0)
   assert.equal((await db.query('SELECT count(*)::int AS n FROM integration_1688_publish_drafts WHERE connection_id=$1', [spare.id])).rows[0].n, 0)
   assert.equal((await db.query("SELECT count(*)::int AS n FROM audit_logs WHERE tenant_id=$1 AND action='1688.connection.delete' AND entity_id=$2", [tenant, spare.id])).rows[0].n, 1)
-  // A shop with products published through the system keeps its history.
+  // Confirmed deletion also removes published records, without deleting system products or refunding old charges.
   const used = await saveConnection(tenant, actor, grant())
-  await db.query("INSERT INTO integration_1688_publish_drafts(tenant_id,connection_id,product_id,cat_id,scene,platform_schema,data_body,status,offer_id) VALUES($1,$2,$3,'1','cbu','{}','{}','published','222')", [tenant, used.id, product])
+  const published=(await db.query("INSERT INTO integration_1688_publish_drafts(tenant_id,connection_id,product_id,cat_id,scene,platform_schema,data_body,status,offer_id) VALUES($1,$2,$3,'1','cbu','{}','{}','published','222')RETURNING id", [tenant, used.id, product])).rows[0]
+  const anotherProduct=(await db.query("INSERT INTO products(tenant_id,name,sku)VALUES($1,'已有平台ID的产品',$2)RETURNING id",[tenant,`KEEP-${randomUUID()}`])).rows[0].id
+  await db.query("INSERT INTO integration_1688_publish_drafts(tenant_id,connection_id,product_id,cat_id,scene,platform_schema,data_body,status,offer_id) VALUES($1,$2,$3,'1','cbu','{}','{}','failed','333')", [tenant, used.id, anotherProduct])
+  await db.query("INSERT INTO integration_1688_agent_jobs(tenant_id,connection_id,draft_id,settings_revision,draft_revision,status)VALUES($1,$2,$3,1,1,'published')",[tenant,used.id,published.id])
+  await db.query("INSERT INTO integration_1688_listings(tenant_id,connection_id,offer_id,title,status,snapshot,product_id)VALUES($1,$2,'222','保留的线上商品','published','{}',$3)",[tenant,used.id,product])
+  await db.query('INSERT INTO team_ai_settings(tenant_id,owner_user_id,credits)VALUES($1,$2,100)',[tenant,actor])
+  await db.query("INSERT INTO team_credit_ledger(tenant_id,owner_user_id,delta,balance_after,reason,ref_id,note)VALUES($1,$2,-20,100,'publish',$3,'历史发布扣费')",[tenant,actor,published.id])
+  const log=(await db.query("INSERT INTO integration_1688_operations(tenant_id,connection_id,api_name,outcome)VALUES($1,$2,'fixture.publish','success')RETURNING id",[tenant,used.id])).rows[0]
   await call('POST', `${shopBase}/${used.id}/disable`)
   const kept = await call('DELETE', `${shopBase}/${used.id}`)
-  assert.equal(kept.statusCode, 409); assert.equal(kept.json().error, 'CONNECTION_IN_USE')
+  assert.equal(kept.statusCode, 409); assert.equal(kept.json().error, 'CONFIRM_PUBLISHED_DELETE')
   assert.equal((await db.query('SELECT count(*)::int AS n FROM integration_1688_connections WHERE id=$1', [used.id])).rows[0].n, 1)
+  const confirmed=await app.inject({method:'DELETE',url:`${shopBase}/${used.id}`,headers:all,payload:{deletePublishedRecords:true}})
+  assert.equal(confirmed.statusCode,200,confirmed.body)
+  for(const table of ['integration_1688_connections','integration_1688_publish_drafts','integration_1688_listings','integration_1688_agent_jobs']){
+    const key=table==='integration_1688_connections'?'id':'connection_id'
+    assert.equal((await db.query(`SELECT count(*)::int n FROM ${table} WHERE ${key}=$1`,[used.id])).rows[0].n,0,table)
+  }
+  assert.equal((await db.query('SELECT count(*)::int n FROM products WHERE id=$1',[product])).rows[0].n,1)
+  assert.equal((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1',[actor])).rows[0].credits,100)
+  assert.equal((await db.query('SELECT count(*)::int n FROM team_credit_ledger WHERE ref_id=$1',[published.id])).rows[0].n,1)
+  assert.equal((await db.query('SELECT connection_id FROM integration_1688_operations WHERE id=$1',[log.id])).rows[0].connection_id,null)
+  const deleteAudit=(await db.query("SELECT after_data FROM audit_logs WHERE entity_id=$1 AND action='1688.connection.delete'",[used.id])).rows[0]
+  assert.equal(deleteAudit.after_data.published,2)
+  assert.equal(deleteAudit.after_data.deletePublishedRecords,true)
 
   // Performance app: synced buyers and orders go with it; a buyer with a follow-up keeps it.
   const perfBase = '/api/integrations/1688/performance/connections'
@@ -94,7 +115,7 @@ try {
   assert.equal((await db.query('SELECT count(*)::int AS n FROM perf_orders WHERE connection_id=$1', [perf.id])).rows[0].n, 0)
   assert.equal((await db.query('SELECT count(*)::int AS n FROM perf_buyers WHERE id=$1', [buyer])).rows[0].n, 0)
 
-  console.log(JSON.stringify({ renameWithoutToken:'ok',renameConflict:'ok',renameIdentityPreserved:'ok',busyWorkKept:'ok',mustDisableFirst: 'ok', productUsage: 'ok', productDelete: 'ok', publishedKept: 'ok', perfDelete: 'ok', followupsKept: 'ok', isolation: 'ok', permissions: 'ok', audited: 'ok' }))
+  console.log(JSON.stringify({ renameWithoutToken:'ok',renameConflict:'ok',renameIdentityPreserved:'ok',busyWorkKept:'ok',mustDisableFirst: 'ok', productUsage: 'ok', productDelete: 'ok', publishedDeletedAfterConfirmation:'ok',productAndCreditLedgerKept:'ok',perfDelete: 'ok', followupsKept: 'ok', isolation: 'ok', permissions: 'ok', audited: 'ok' }))
 } finally {
   globalThis.fetch = originalFetch
   for (const id of tenants) { await db.query('DELETE FROM audit_logs WHERE tenant_id=$1', [id]); await db.query('DELETE FROM integration_1688_publish_drafts WHERE tenant_id=$1', [id]); await db.query('DELETE FROM tenants WHERE id=$1', [id]) }
