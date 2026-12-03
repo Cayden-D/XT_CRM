@@ -41,7 +41,8 @@
 .shop-modal { position:relative; display:flex; flex-direction:column; width:560px; max-width:100%; max-height:90dvh; background:white; border:1px solid #d4dce6; border-radius:8px; box-shadow:0 16px 60px #18382524; font-size:13px; overflow:hidden; }
 .shop-modal.wide { width:960px; }
 .shop-modal>header { display:flex; align-items:center; justify-content:space-between; padding:16px 22px; border-bottom:1px solid #e1e7ed; gap:12px; }
-.shop-modal h2 { font-size:18px; margin:0; }
+.shop-modal>header h2 { position:static; inset:auto; flex:1; min-width:0; font-size:18px; line-height:1.4; margin:0; }
+.shop-modal>header>button:last-child { margin-left:auto; }
 .shop-modal h3 { font-size:15px; line-height:1.6; }
 .shop-modal form { overflow:auto; }
 .shop-modal-body { padding:22px; overflow:auto; min-height:0; }
@@ -556,3 +557,9 @@
 
 .queue-credits { margin:0 0 12px; padding:8px 12px; border:1px solid #d6e2ef; border-radius:5px; background:#f6f9fc; color:#40536b; font-size:13px; }
 .queue-credits.low { border-color:#f5c99b; background:#fff7ed; color:#9a3412; }
+
+/* Text actions have content width; icon actions retain their square hit target. */
+.shop-connections-table td:first-child { min-width:180px; overflow-wrap:anywhere; }
+.shop-connections-table .connection-action-cell { text-align:right; width:390px; }
+.shop-workspace .conn-actions button.danger { color:#b13939; border-color:#e4bcbc; }
+@media(max-width:760px) { .shop-connections-table { min-width:680px; } }

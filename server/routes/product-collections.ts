@@ -33,9 +33,9 @@ async function getCollectorIdentity(request:FastifyRequest,reply:FastifyReply){
   if(typeof key!=='string'||!key.startsWith('crm1688_')){reply.code(401).send({error:'INVALID_COLLECTOR_KEY',message:'采集密钥缺失或格式无效。'});return null}
   const result=await db.query<{id:string;tenant_id:string;user_id:string;email:string;display_name:string;can_publish:boolean}>(`
     SELECT k.id,k.tenant_id,k.user_id,u.email::text,u.display_name,
-      EXISTS(SELECT 1 FROM user_roles ur JOIN roles r ON r.id=ur.role_id AND r.tenant_id=k.tenant_id
-        WHERE ur.user_id=u.id AND r.permissions ?| ARRAY['*','integration:*','integration:publish']) AS can_publish
-    FROM product_collector_keys k JOIN users u ON u.id=k.user_id AND u.tenant_id=k.tenant_id AND u.status='active' AND u.deleted_at IS NULL
+      (u.is_platform_admin OR EXISTS(SELECT 1 FROM user_roles ur JOIN roles r ON r.id=ur.role_id AND r.tenant_id=k.tenant_id
+        WHERE ur.user_id=u.id AND r.permissions ?| ARRAY['*','integration:*','integration:publish'])) AS can_publish
+    FROM product_collector_keys k JOIN users u ON u.id=k.user_id AND (u.tenant_id=k.tenant_id OR u.is_platform_admin) AND u.status='active' AND u.deleted_at IS NULL
     WHERE k.key_hash=$1 AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at>now())`,[hashKey(key)])
   const identity=result.rows[0]
   if(!identity){reply.code(401).send({error:'INVALID_COLLECTOR_KEY',message:'采集密钥无效或已被吊销。'});return null}
@@ -100,7 +100,7 @@ export async function productCollectionRoutes(app:FastifyInstance){
       await client.query('BEGIN')
       const grant=(await client.query(`UPDATE product_collector_connects SET redeemed_at=now() WHERE challenge=$1 AND redeemed_at IS NULL AND expires_at>now() RETURNING tenant_id,user_id`,[challenge])).rows[0]
       if(!grant){await client.query('ROLLBACK');return reply.code(202).send({data:{pending:true}})}
-      const user=(await client.query(`SELECT id,email::text,display_name FROM users WHERE id=$1 AND tenant_id=$2 AND status='active' AND deleted_at IS NULL`,[grant.user_id,grant.tenant_id])).rows[0]
+      const user=(await client.query(`SELECT id,email::text,display_name FROM users WHERE id=$1 AND (tenant_id=$2 OR is_platform_admin) AND status='active' AND deleted_at IS NULL`,[grant.user_id,grant.tenant_id])).rows[0]
       if(!user){await client.query('ROLLBACK');return reply.code(403).send({error:'USER_INACTIVE',message:'授权账号已停用。'})}
       const plainKey=`crm1688_${randomBytes(24).toString('base64url')}`
       await client.query(`INSERT INTO product_collector_keys(tenant_id,user_id,name,key_prefix,key_hash)VALUES($1,$2,$3,$4,$5)`,[grant.tenant_id,grant.user_id,input.data.client==='extension'?'浏览器插件':'油猴脚本',plainKey.slice(0,16),hashKey(plainKey)])

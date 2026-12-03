@@ -6,7 +6,7 @@ import TeamsAdmin from './TeamsAdmin'
 import './1688.css'
 
 type Role = { code:string; name:string; permissions:string[] }
-type Account = { id:string; email:string; display_name:string; mobile:string|null; status:'active'|'disabled'|'invited'; last_login_at:string|null; created_at:string; roles:{code:string;name:string}[]; parent_name?:string|null }
+type Account = { id:string; email:string; display_name:string; mobile:string|null; status:'active'|'disabled'|'invited'; last_login_at:string|null; created_at:string; roles:{code:string;name:string}[]; parent_name?:string|null; is_platform_admin?:boolean }
 const base = '/api/users'
 const json = (method:string, body:unknown) => ({ method, body:JSON.stringify(body) })
 const message = (cause:unknown) => cause instanceof Error ? cause.message : '操作未完成，请稍后重试。'
@@ -34,7 +34,7 @@ export default function UsersAdminPage({user}:{user:SessionUser}) {
     } catch (cause) { setError(message(cause)) } finally { setBusy('') }
   }
   const me = user.id ?? user.sub
-  const isSuper = (a:Account) => a.roles.some(r => r.code === 'super_admin')
+  const isSuper = (a:Account) => a.is_platform_admin || (!user.platformAdmin && a.roles.some(r => r.code === 'super_admin'))
   const active = accounts.filter(a => a.status === 'active').length
   return <div className="shop-page users-admin">
     <div className="shop-page-heading"><div><p>{scope === 'team' ? '我的子账号 · ' : ''}{accounts.length} 个账号 · {active} 个启用中</p></div>
@@ -45,7 +45,7 @@ export default function UsersAdminPage({user}:{user:SessionUser}) {
     {loading && !accounts.length ? <div className="shop-empty"><LoaderCircle className="spin"/></div>
       : <div className="shop-table-scroll"><table className="shop-table"><thead><tr><th>姓名</th><th>登录邮箱</th><th>角色</th>{scope === 'all' && <th>所属主管</th>}<th>状态</th><th>最近登录</th><th>开设时间</th><th/></tr></thead>
         <tbody>{accounts.map(a => { const self = a.id === me, locked = isSuper(a); return <tr key={a.id} className={a.status !== 'active' ? 'users-disabled' : ''}>
-          <td><strong>{a.display_name}</strong>{self && <span className="shop-status positive users-self">我</span>}{a.mobile && <small className="users-sub">{a.mobile}</small>}</td>
+          <td><strong>{a.display_name}</strong>{a.is_platform_admin&&<small>系统管理员 · 全部工作区</small>}{self && <span className="shop-status positive users-self">我</span>}{a.mobile && <small className="users-sub">{a.mobile}</small>}</td>
           <td>{a.email}</td>
           <td>{locked || self ? <span className={`shop-status ${locked ? 'positive' : ''}`}>{a.roles.map(r => r.name).join('、') || '无角色'}</span>
             : <select aria-label={`${a.display_name} 的角色`} value={a.roles[0]?.code ?? ''} disabled={Boolean(busy)} onChange={e => void update(a, { role:e.target.value })}>

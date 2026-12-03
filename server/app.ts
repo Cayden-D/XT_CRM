@@ -39,7 +39,7 @@ export async function buildApp() {
     origin: config.CORS_ORIGIN,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Collector-Key'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Collector-Key', 'X-Workspace-Id'],
     // Lets the browser read the server-chosen file name of CSV exports.
     exposedHeaders: ['Content-Disposition'],
   }

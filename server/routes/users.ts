@@ -47,16 +47,16 @@ async function roleId(request: FastifyRequest, code: string) {
   return role.id
 }
 async function target(request: FastifyRequest, id: string) {
-  const row = (await db.query<{ id: string; email: string; parent_user_id: string | null; roles: string[] }>(`SELECT u.id,u.email::text,u.parent_user_id,array_remove(array_agg(r.code),NULL) AS roles FROM users u
+  const row = (await db.query<{ id: string; email: string; parent_user_id: string | null; roles: string[]; is_platform_admin:boolean }>(`SELECT u.id,u.email::text,u.parent_user_id,u.is_platform_admin,array_remove(array_agg(r.code),NULL) AS roles FROM users u
     LEFT JOIN user_roles ur ON ur.user_id=u.id LEFT JOIN roles r ON r.id=ur.role_id WHERE u.id=$1 AND u.tenant_id=$2 AND u.deleted_at IS NULL GROUP BY u.id`, [id, tenant(request)])).rows[0]
   if (!row) throw new AccountError(404, 'NOT_FOUND', '账号不存在。')
   // A supervisor reaches only the accounts they opened, and only while those still hold team roles; others look absent.
   if (!fullAccess(request) && (row.parent_user_id !== request.authUser.sub || row.roles.some(r => !TEAM_ROLES.includes(r)))) throw new AccountError(404, 'NOT_FOUND', '账号不存在。')
-  if (row.roles.includes('super_admin') && row.id !== request.authUser.sub) throw new AccountError(403, 'PROTECTED', '超级管理员账号不能在这里修改。')
+  if (row.id !== request.authUser.sub && (row.is_platform_admin || (row.roles.includes('super_admin') && !request.authUser.platformAdmin))) throw new AccountError(403, 'PROTECTED', '此管理员账号不能在这里修改。')
   return row
 }
 /** `parent`: only the accounts this supervisor opened. */
-const listUsers = (tenantId: string, parent: string | null = null) => db.query(`SELECT u.id,u.email::text,u.display_name,u.mobile,u.status,u.last_login_at,u.created_at,
+const listUsers = (tenantId: string, parent: string | null = null) => db.query(`SELECT u.id,u.email::text,u.display_name,u.mobile,u.status,u.last_login_at,u.created_at,u.is_platform_admin,
     u.parent_user_id,pu.display_name AS parent_name,
     coalesce(json_agg(json_build_object('code',r.code,'name',r.name) ORDER BY r.code) FILTER (WHERE r.id IS NOT NULL),'[]') AS roles
   FROM users u LEFT JOIN users pu ON pu.id=u.parent_user_id LEFT JOIN user_roles ur ON ur.user_id=u.id LEFT JOIN roles r ON r.id=ur.role_id

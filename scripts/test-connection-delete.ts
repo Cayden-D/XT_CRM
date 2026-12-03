@@ -21,6 +21,20 @@ try {
   // Product app: a duplicate authorization with synced listings and an unpublished draft.
   const shopBase = '/api/integrations/1688/connections'
   const spare = await saveConnection(tenant, actor, grant())
+  const beforeRename=(await db.query('SELECT token_ciphertext,ali_id,status FROM integration_1688_connections WHERE id=$1',[spare.id])).rows[0]
+  const rename=(payload:object,headers=all)=>app.inject({method:'PATCH',url:`${shopBase}/${spare.id}`,headers,payload})
+  assert.equal((await rename({name:'新名称'},auth(['integration:read']))).statusCode,403)
+  assert.equal((await rename({name:'新名称'},auth(['*'],tenants[1]))).statusCode,404)
+  assert.equal((await rename({name:'   '})).statusCode,400)
+  assert.equal((await rename({name:'x'.repeat(101)})).statusCode,400)
+  assert.equal((await rename({name:'新名称',aliId:'123'})).statusCode,400)
+  const renamed=await rename({name:'  本公司现货店铺  ',expectedName:spare.display_name})
+  assert.equal(renamed.statusCode,200,renamed.body);assert.equal(renamed.json().data.display_name,'本公司现货店铺')
+  assert.ok(!renamed.body.includes('token_ciphertext'))
+  assert.deepEqual((await db.query('SELECT token_ciphertext,ali_id,status FROM integration_1688_connections WHERE id=$1',[spare.id])).rows[0],beforeRename)
+  assert.equal((await rename({name:'过期编辑',expectedName:spare.display_name})).statusCode,409)
+  const renamedAudit=(await db.query("SELECT before_data,after_data FROM audit_logs WHERE entity_id=$1 AND action='1688.connection.rename'",[spare.id])).rows[0]
+  assert.equal(renamedAudit.before_data.displayName,spare.display_name);assert.equal(renamedAudit.after_data.displayName,'本公司现货店铺')
   await db.query("INSERT INTO integration_1688_listings(tenant_id,connection_id,offer_id,title,status,snapshot) VALUES($1,$2,'111','同步商品','published','{}')", [tenant, spare.id])
   const product = (await db.query("INSERT INTO products(tenant_id,name,sku) VALUES($1,'测试产品',$2) RETURNING id", [tenant, `SKU-${randomUUID().slice(0, 6)}`])).rows[0].id
   await db.query("INSERT INTO integration_1688_publish_drafts(tenant_id,connection_id,product_id,cat_id,scene,platform_schema,data_body) VALUES($1,$2,$3,'1','cbu','{}','{}')", [tenant, spare.id, product])
@@ -28,6 +42,23 @@ try {
   const active = await call('DELETE', `${shopBase}/${spare.id}`)
   assert.equal(active.statusCode, 409); assert.equal(active.json().error, 'CONNECTION_ACTIVE')
   assert.equal((await call('POST', `${shopBase}/${spare.id}/disable`)).statusCode, 200)
+  await db.query("UPDATE integration_1688_publish_drafts SET status='unknown' WHERE connection_id=$1",[spare.id])
+  assert.equal((await call('DELETE',`${shopBase}/${spare.id}`)).json().error,'CONNECTION_BUSY')
+  await db.query("UPDATE integration_1688_publish_drafts SET status='draft' WHERE connection_id=$1",[spare.id])
+  const draft=(await db.query('SELECT id FROM integration_1688_publish_drafts WHERE connection_id=$1',[spare.id])).rows[0]
+  const agent=(await db.query("INSERT INTO integration_1688_agent_jobs(tenant_id,connection_id,draft_id,settings_revision,draft_revision,status)VALUES($1,$2,$3,1,1,'analyzing')RETURNING id",[tenant,spare.id,draft.id])).rows[0]
+  for(const status of ['analyzing','publishing','unknown']){
+    await db.query('UPDATE integration_1688_agent_jobs SET status=$2 WHERE id=$1',[agent.id,status])
+    assert.equal((await call('DELETE',`${shopBase}/${spare.id}`)).json().error,'CONNECTION_BUSY',status)
+  }
+  await db.query("UPDATE integration_1688_agent_jobs SET status='cancelled' WHERE id=$1",[agent.id])
+  const source=(await db.query("INSERT INTO collected_products(tenant_id,source,source_product_id,source_url,title)VALUES($1,'1688','123','https://detail.1688.com/offer/123.html','删除保护测试')RETURNING id",[tenant])).rows[0]
+  const queue=(await db.query("INSERT INTO integration_1688_collection_queue_jobs(tenant_id,connection_id,collected_product_id,source_updated_at,status)VALUES($1,$2,$3,now(),'processing')RETURNING id",[tenant,spare.id,source.id])).rows[0]
+  for(const status of ['processing','unknown']){
+    await db.query('UPDATE integration_1688_collection_queue_jobs SET status=$2 WHERE id=$1',[queue.id,status])
+    assert.equal((await call('DELETE',`${shopBase}/${spare.id}`)).json().error,'CONNECTION_BUSY',status)
+  }
+  await db.query("UPDATE integration_1688_collection_queue_jobs SET status='cancelled' WHERE id=$1",[queue.id])
   const usage = (await call('GET', `${shopBase}/${spare.id}/usage`)).json().data
   assert.deepEqual([usage.status, usage.listings, usage.drafts, usage.published], ['disabled', 1, 1, 0])
   // Other tenants and people without manage permission cannot delete it.
@@ -63,7 +94,7 @@ try {
   assert.equal((await db.query('SELECT count(*)::int AS n FROM perf_orders WHERE connection_id=$1', [perf.id])).rows[0].n, 0)
   assert.equal((await db.query('SELECT count(*)::int AS n FROM perf_buyers WHERE id=$1', [buyer])).rows[0].n, 0)
 
-  console.log(JSON.stringify({ mustDisableFirst: 'ok', productUsage: 'ok', productDelete: 'ok', publishedKept: 'ok', perfDelete: 'ok', followupsKept: 'ok', isolation: 'ok', permissions: 'ok', audited: 'ok' }))
+  console.log(JSON.stringify({ renameWithoutToken:'ok',renameConflict:'ok',renameIdentityPreserved:'ok',busyWorkKept:'ok',mustDisableFirst: 'ok', productUsage: 'ok', productDelete: 'ok', publishedKept: 'ok', perfDelete: 'ok', followupsKept: 'ok', isolation: 'ok', permissions: 'ok', audited: 'ok' }))
 } finally {
   globalThis.fetch = originalFetch
   for (const id of tenants) { await db.query('DELETE FROM audit_logs WHERE tenant_id=$1', [id]); await db.query('DELETE FROM integration_1688_publish_drafts WHERE tenant_id=$1', [id]); await db.query('DELETE FROM tenants WHERE id=$1', [id]) }

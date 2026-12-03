@@ -32,6 +32,10 @@ async function teamByOwner(tenantId: string, ownerId: string, client: Queryable 
 
 /** The team an account belongs to: its own if it is top-level, else the team of the account that opened it. */
 export async function teamOf(tenantId: string, userId: string, client: Queryable = db): Promise<Team> {
+  // A system administrator keeps their own identity while managing another workspace, without creating shadow users
+  // or charging that workspace's staff. Scheduled work and ordinary team accounting retain their existing rules.
+  const global = (await client.query("SELECT tenant_id FROM users WHERE id=$1 AND is_platform_admin AND status='active' AND deleted_at IS NULL", [userId])).rows[0]
+  if (global) return { ...await teamByOwner(global.tenant_id,userId,client), unlimited:true }
   const row = (await client.query('SELECT coalesce(parent_user_id,id) AS owner FROM users WHERE id=$1 AND tenant_id=$2', [userId, tenantId])).rows[0]
   if (!row) throw new IntegrationError('TEAM_NOT_FOUND', '找不到该账号所属的团队。', 404)
   return teamByOwner(tenantId, row.owner, client)

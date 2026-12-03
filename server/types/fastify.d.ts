@@ -21,4 +21,6 @@ export interface AuthToken {
   displayName: string
   roles: string[]
   permissions: string[]
+  platformAdmin?: boolean
+  homeTenantId?: string
 }

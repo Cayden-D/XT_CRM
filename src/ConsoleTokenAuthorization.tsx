@@ -48,7 +48,8 @@ export default function ConsoleTokenAuthorization({connection,close,saved}:{conn
       {connection&&<p>更新店铺：<b>{connection.name}</b></p>}
       <p>在 1688 开放平台当前应用的「多用户授权」中，复制用户已确认授权后的「已授权token」。</p>
       {shops.length>0&&<label>所属店铺<select aria-label="所属店铺" required value={aliId} disabled={busy||Boolean(connection?.aliId)} onChange={e=>setAliId(e.target.value)}><option value="">请选择工作区店铺</option>{shops.map(shop=><option key={shop.aliId} value={shop.aliId}>{shop.label}</option>)}</select></label>}
-      {shops.length>0&&<p className="shop-note">选择此 Token 对应的工作区店铺。这里只关联系统已配置的店铺，不向平台申请授权。</p>}
+      {shops.length>0&&<p className="shop-note">这里列出当前工作区已授权的店铺账号。请选择 Token 实际所属的店铺，系统按此归属保存商品与任务。</p>}
+      {shops.length>0&&<p className="shop-note">新增列表之外的店铺，需由管理员先加入当前工作区的授权范围；同账号已有连接时会更新原记录。</p>}
       <label>店铺名称（可选）<input aria-label="店铺名称（可选）" value={name} maxLength={100} disabled={busy} onChange={e=>setName(e.target.value)} placeholder="例如：本公司现货店铺"/></label>
       <label>已授权 Token<input ref={secret} aria-label="已授权 Token" type="password" value={token} required minLength={16} maxLength={2048} autoComplete="off" autoCapitalize="none" spellCheck={false} disabled={busy} onChange={e=>setToken(e.target.value)} placeholder="粘贴控制台的已授权token"/></label>
       <p className="shop-note">此 Token 已在平台完成授权。系统仅加密保存，调用商品 API 时直接携带；不再请求平台授权或刷新令牌。更新时请填写当前店铺的 Token。</p>

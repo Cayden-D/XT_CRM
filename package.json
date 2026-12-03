@@ -22,6 +22,7 @@
     "test:brands": "tsx scripts/test-brands.ts",
     "test:team-credits": "tsx scripts/test-team-credits.ts",
     "test:users-admin": "tsx scripts/test-users-admin.ts",
+    "test:platform-admin": "tsx scripts/test-platform-admin.ts",
     "test:chat-inquiry": "tsx scripts/test-chat-inquiry.ts",
     "test:1688-categories": "tsx scripts/test-1688-categories.ts",
     "test:order-list": "tsx scripts/test-order-list.ts",

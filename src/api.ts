@@ -7,6 +7,8 @@ export type SessionUser = {
   sub?: string
   id?: string
   tenantId?: string
+  homeTenantId?: string
+  platformAdmin?: boolean
   email: string
   displayName: string
   roles: string[]
@@ -64,13 +66,17 @@ export class ApiError extends Error {
 }
 
 export const getToken = () => localStorage.getItem(TOKEN_KEY)
-export const clearToken = () => localStorage.removeItem(TOKEN_KEY)
+export const clearToken = () => { localStorage.removeItem(TOKEN_KEY); sessionStorage.removeItem('crm:workspace') }
+export const setWorkspaceId = (id:string) => sessionStorage.setItem('crm:workspace',id)
+const sessionHeaders = ():Record<string,string> => {
+  const token=getToken(),workspace=sessionStorage.getItem('crm:workspace')
+  return {...(token?{Authorization:`Bearer ${token}`} : {}),...(workspace?{'X-Workspace-Id':workspace}:{})}
+}
 
 export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const token = getToken()
   const response = await fetch(`${API_BASE}${path}`, {
     ...options,
-    headers: { ...(options.body != null ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...options.headers },
+    headers: { ...(options.body != null ? { 'Content-Type': 'application/json' } : {}), ...(path==='/api/auth/login'?{}:sessionHeaders()), ...options.headers },
   })
   if (response.status === 401 && path !== '/api/auth/login') {
     clearToken()
@@ -86,8 +92,7 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
 
 /** Downloads an authenticated file (e.g. CSV export) without exposing the token in a URL. */
 export async function download(path: string, fallbackName: string) {
-  const token = getToken()
-  const response = await fetch(`${API_BASE}${path}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+  const response = await fetch(`${API_BASE}${path}`, { headers: sessionHeaders() })
   if (!response.ok) {
     const body = await response.json().catch(() => ({})) as { message?: string }
     throw new ApiError(response.status, body.message ?? '导出失败，请稍后重试。')
@@ -100,11 +105,12 @@ export async function download(path: string, fallbackName: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-export async function login(email: string, password: string) {
+export async function login(email: string, password: string, tenant?:string) {
   const result = await request<{ token: string; user: SessionUser }>('/api/auth/login', {
-    method: 'POST', body: JSON.stringify({ email, password, tenant: 'default' }),
+    method: 'POST', body: JSON.stringify({ email, password, ...(tenant?{tenant}:{}) }),
   })
   localStorage.setItem(TOKEN_KEY, result.token)
+  sessionStorage.removeItem('crm:workspace')
   return result.user
 }
 
@@ -147,8 +153,7 @@ export const getAiModels=()=>request<{data:{provider:'qwen';configured:boolean;d
 export const sendAiMessage=(data:{message:string;conversationId?:string|null;model?:AiModel;context?:AiContext})=>request<{data:{conversationId:string;message:AiMessage;model:string}}>('/api/ai/chat',{method:'POST',body:JSON.stringify(data)})
 /** /api/ai/chat as a stream: answer text arrives through `onText`; resolves with the saved message. */
 export async function streamAiMessage(data:{message:string;conversationId?:string|null;model?:AiModel;context?:AiContext},on:{onStart?:(conversationId:string)=>void;onText:(text:string)=>void;onTools:(names:string[])=>void}){
-  const token=getToken()
-  const response=await fetch(`${API_BASE}/api/ai/chat/stream`,{method:'POST',body:JSON.stringify(data),headers:{'Content-Type':'application/json',Accept:'text/event-stream',...(token?{Authorization:`Bearer ${token}`}:{})}})
+  const response=await fetch(`${API_BASE}/api/ai/chat/stream`,{method:'POST',body:JSON.stringify(data),headers:{'Content-Type':'application/json',Accept:'text/event-stream',...sessionHeaders()}})
   if(response.status===401){clearToken();window.dispatchEvent(new Event('crm:unauthorized'))}
   if(!response.ok||!response.body){const body=await response.json().catch(()=>({})) as {message?:string};throw new ApiError(response.status,body.message??'AI 暂时无法响应。')}
   const reader=response.body.pipeThrough(new TextDecoderStream()).getReader()

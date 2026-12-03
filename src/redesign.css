@@ -189,7 +189,24 @@ body { font-size:14px; line-height:1.5; }
   .queue-auto { margin-left:0; }
 }
 
-.conn-actions { justify-content:flex-end; gap:6px; flex-wrap:nowrap; }
-.conn-actions button { white-space:nowrap; min-height:30px; padding:4px 10px; font-size:13px; color:var(--text-2); }
+.shop-workspace .conn-actions { justify-content:flex-end; gap:8px; flex-wrap:wrap; }
+.shop-workspace .conn-actions button { width:auto; height:auto; flex:0 0 auto; white-space:nowrap; min-height:36px; padding:8px 12px; font-size:13px; color:var(--text-2); }
 .home-chart-empty { display:grid; place-items:center; height:160px; margin:0; color:var(--text-3); }
 .co-table th:first-child:has(input),.co-table td:first-child:has(input) { width:36px; padding-right:0; }
+
+/* System account and workspace context remain visible alongside the signed-in identity. */
+.sidebar { overflow-y:auto; }
+.sidebar nav { flex-shrink:0; }
+.workspace-switcher { margin:0 0 12px; padding:12px 4px; border-bottom:1px solid #ffffff24; min-width:0; }
+.workspace-switcher>b { display:block; margin-bottom:8px; color:#fff; font-size:13px; }
+.workspace-switcher label { display:block; color:#b9c6d6; font-size:12px; }
+.workspace-switcher select { display:block; width:100%; min-width:0; min-height:40px; margin-top:4px; padding:6px; border:1px solid #7d92af; border-radius:4px; background:#fff; color:#18304c; font-size:13px; }
+.sidebar .workspace-switcher button { justify-content:center; min-height:40px; margin:8px 0; padding:8px; border:1px solid #7d92af; border-radius:4px; font-size:13px; color:#fff; }
+.workspace-switcher button:disabled { opacity:.55; cursor:default; }
+.workspace-switcher small { display:block; color:#b9c6d6; line-height:1.6; font-size:12px; }
+.workspace-switcher p { color:#ffd7cb; overflow-wrap:anywhere; font-size:12px; }
+.workspace-switcher :focus-visible { outline:2px solid #a9d2ff; outline-offset:2px; }
+.login-workspace { margin:0 0 16px; color:var(--text-2); font-size:13px; }
+.login-workspace summary { cursor:pointer; padding:4px 0; }
+.login-workspace label { display:block; margin:8px 0; }
+.login-workspace input { min-height:44px; width:100%; padding:8px 12px; border:1px solid var(--line); border-radius:4px; background:#fff; }

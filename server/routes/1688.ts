@@ -1,4 +1,5 @@
 import { tokenAuthorizationRoutes } from './1688-token-authorization.js'
+import type { PoolClient } from 'pg'
 import { deleteListingRoutes } from './1688-delete.js'
 import { validateLogistics } from '../../shared/1688-logistics.js'
 import { titleLength, titleLimit } from '../../shared/1688-title.js'
@@ -195,17 +196,20 @@ export async function publishDraft(request: Pick<FastifyRequest,'params'|'body'|
 }
 
 /** What deleting a product connection would remove (or why it cannot be deleted). */
-async function connectionUsage(id: string, tenantId: string) {
-  const row = (await db.query(`SELECT c.status,c.display_name,
+async function connectionUsage(id: string, tenantId: string,client?:PoolClient) {
+  const row = (await (client??db).query(`SELECT c.status,c.display_name,
       (SELECT count(*) FROM integration_1688_listings l WHERE l.connection_id=c.id)::int AS listings,
       (SELECT count(*) FROM integration_1688_listings l WHERE l.connection_id=c.id AND l.product_id IS NOT NULL)::int AS bound,
       (SELECT count(*) FROM integration_1688_publish_drafts d WHERE d.connection_id=c.id AND (d.status='published' OR d.offer_id IS NOT NULL))::int AS published,
       (SELECT count(*) FROM integration_1688_publish_drafts d WHERE d.connection_id=c.id AND d.status<>'published' AND d.offer_id IS NULL)::int AS drafts,
       (SELECT count(*) FROM integration_1688_collection_queue_jobs j WHERE j.connection_id=c.id)::int AS queue_jobs,
-      (SELECT count(*) FROM integration_1688_agent_jobs j WHERE j.connection_id=c.id)::int AS agent_jobs
+      (SELECT count(*) FROM integration_1688_agent_jobs j WHERE j.connection_id=c.id)::int AS agent_jobs,
+      ((SELECT count(*) FROM integration_1688_publish_drafts d WHERE d.connection_id=c.id AND d.status IN ('submitting','unknown'))+
+       (SELECT count(*) FROM integration_1688_collection_queue_jobs j WHERE j.connection_id=c.id AND j.status IN ('processing','unknown'))+
+       (SELECT count(*) FROM integration_1688_agent_jobs j WHERE j.connection_id=c.id AND j.status IN ('analyzing','publishing','unknown')))::int AS active_jobs
     FROM integration_1688_connections c WHERE c.id=$1 AND c.tenant_id=$2`, [id, tenantId])).rows[0]
   if (!row) throw new IntegrationError('NOT_FOUND', '连接不存在。', 404)
-  return row as { status: string; display_name: string; listings: number; bound: number; published: number; drafts: number; queue_jobs: number; agent_jobs: number }
+  return row as { status: string; display_name: string; active_jobs:number; listings: number; bound: number; published: number; drafts: number; queue_jobs: number; agent_jobs: number }
 }
 
 export async function integration1688Routes(app: FastifyInstance) {
@@ -250,6 +254,21 @@ export async function integration1688Routes(app: FastifyInstance) {
     await audit(request.authUser.tenantId, request.authUser.sub, id, '1688.disable', request.id)
     return { data: { disabled: true } }
   })
+  app.patch('/connections/:id',{preHandler:requirePermission('integration:manage')},async request=>{
+    const {id}=idSchema.parse(request.params)
+    const {name,expectedName}=z.object({name:z.string().trim().min(1).max(100),expectedName:z.string().max(200).optional()}).strict().parse(request.body)
+    const client=await db.connect()
+    try{
+      await client.query('BEGIN')
+      const before=(await client.query('SELECT display_name FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2 FOR UPDATE',[id,request.authUser.tenantId])).rows[0]
+      if(!before)throw new IntegrationError('NOT_FOUND','店铺连接不存在。',404)
+      if(expectedName!==undefined&&expectedName!==before.display_name)throw new IntegrationError('CONNECTION_NAME_CONFLICT','店铺名称已被其他操作修改，请刷新后重试。',409)
+      const row=(await client.query('UPDATE integration_1688_connections SET display_name=$3,updated_at=now() WHERE id=$1 AND tenant_id=$2 RETURNING id,display_name',[id,request.authUser.tenantId,name])).rows[0]
+      await client.query("INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,before_data,after_data,request_id)VALUES($1,$2,'1688.connection.rename','1688_connection',$3,$4,$5,$6)",[request.authUser.tenantId,request.authUser.sub,id,JSON.stringify({displayName:before.display_name}),JSON.stringify({displayName:name}),request.id])
+      await client.query('COMMIT')
+      return {data:row}
+    }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
+  })
   // Removing a connection nobody uses (a duplicate authorization, a test shop). Only a disabled connection can go, and
   // never one with products published through it: that history stays. Synced listings, unpublished drafts, queue and
   // Agent jobs go with it (they can be synced or recreated); call logs and pictures are kept without the link.
@@ -259,12 +278,16 @@ export async function integration1688Routes(app: FastifyInstance) {
   })
   app.delete('/connections/:id', { preHandler: requirePermission('integration:manage') }, async request => {
     const { id } = idSchema.parse(request.params)
-    const usage = await connectionUsage(id, request.authUser.tenantId)
-    if (usage.status !== 'disabled') throw new IntegrationError('CONNECTION_ACTIVE', '请先停用这个店铺连接，再删除。', 409)
-    if (usage.published) throw new IntegrationError('CONNECTION_IN_USE', `这个店铺有 ${usage.published} 个通过本系统发布过的商品，发布记录需要保留，不能删除；保持停用即可。`, 409)
     const client = await db.connect()
     try {
       await client.query('BEGIN')
+      const locked=await client.query('SELECT id FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2 FOR UPDATE',[id,request.authUser.tenantId])
+      if(!locked.rows.length)throw new IntegrationError('NOT_FOUND','店铺连接不存在。',404)
+      for(const table of ['integration_1688_collection_queue_jobs','integration_1688_publish_drafts','integration_1688_agent_jobs'])await client.query(`SELECT id FROM ${table} WHERE connection_id=$1 AND tenant_id=$2 FOR UPDATE`,[id,request.authUser.tenantId])
+      const usage=await connectionUsage(id,request.authUser.tenantId,client)
+      if(usage.status!=='disabled')throw new IntegrationError('CONNECTION_ACTIVE','请先停用这个店铺连接，再删除。',409)
+      if(usage.active_jobs)throw new IntegrationError('CONNECTION_BUSY','店铺仍有执行中或结果待核对的任务，请先等待结束或核对结果后再删除。',409)
+      if(usage.published)throw new IntegrationError('CONNECTION_IN_USE',`这个店铺有 ${usage.published} 个通过本系统发布过的商品，发布记录需要保留，不能删除；保持停用即可。`,409)
       await client.query("DELETE FROM integration_1688_publish_drafts WHERE connection_id=$1 AND tenant_id=$2 AND status<>'published' AND offer_id IS NULL", [id, request.authUser.tenantId])
       const removed = await client.query('DELETE FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2 AND status=\'disabled\' RETURNING id', [id, request.authUser.tenantId])
       if (!removed.rows.length) throw new IntegrationError('NOT_FOUND', '连接不存在或状态已变化，请刷新后重试。', 409)

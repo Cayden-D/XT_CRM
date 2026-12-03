@@ -36,7 +36,7 @@ Copy-Item .env.example .env.local
 npm run create-admin
 ```
 
-复制后先填写 `.env.local`，移除未使用的 1688 回调占位值，确保脚本参数与数据库配置一致。运行初始化脚本前设置 `CRM_DB_PASSWORD`，运行管理员脚本前设置至少 12 位的 `CRM_ADMIN_PASSWORD`。
+复制后先填写 `.env.local`，移除未使用的 1688 回调占位值，确保脚本参数与数据库配置一致。运行初始化脚本前设置 `CRM_DB_PASSWORD`，运行管理员脚本前设置 12–72 位、含字母和数字的 `CRM_ADMIN_PASSWORD`；需管理全部工作区时显式设置 `CRM_PLATFORM_ADMIN=true`（先应用迁移 079）。
 
 分别启动前端和 API：
 
@@ -157,13 +157,13 @@ psql -h 127.0.0.1 -U crm_app -d ai_crm \
   -c 'SELECT filename, applied_at FROM schema_migrations ORDER BY filename DESC LIMIT 5;'
 ```
 
-首次部署需要建立管理员。该命令会重置同邮箱账号的密码并授予超级管理员权限，常规更新跳过。
+首次部署需要建立管理员。该命令会重置所属工作区内同邮箱账号的密码并授予工作区超级管理员权限；示例中的 `CRM_PLATFORM_ADMIN=true` 另行授予全部工作区的系统管理权限，常规发布跳过账号初始化。
 
 ```bash
 read -r -p '管理员邮箱: ' CRM_ADMIN_EMAIL_INPUT
 read -r -s -p '管理员密码（至少 12 位）: ' CRM_ADMIN_PASSWORD_INPUT
 printf '\n'
-CRM_ADMIN_EMAIL="$CRM_ADMIN_EMAIL_INPUT" CRM_ADMIN_PASSWORD="$CRM_ADMIN_PASSWORD_INPUT" npm run create-admin
+CRM_ADMIN_EMAIL="$CRM_ADMIN_EMAIL_INPUT" CRM_ADMIN_PASSWORD="$CRM_ADMIN_PASSWORD_INPUT" CRM_PLATFORM_ADMIN=true npm run create-admin
 unset CRM_ADMIN_EMAIL_INPUT CRM_ADMIN_PASSWORD_INPUT
 ```
 
@@ -315,11 +315,47 @@ npm run test:order-list
 
 ## 应用授权方式
 
-商品应用直接保存平台已授权的持久 accessToken。在“设置 → 店铺授权”的商品应用区域点击“保存 Token”，粘贴 **1688 开放平台 → 当前商品应用 → 多用户授权 → 已确认用户 → 已授权token**，可选填写店铺名称后保存。保存期间只做本地格式校验、加密与数据库写入，不调用账号接口、不请求平台重新授权、不换取或刷新 OAuth 令牌。后续商品 API 请求由服务器签名并直接携带该 `access_token`。本地官方文档副本见 [API 授权](docs/api授权.html)、[API 调用](docs/api调用.html)、[签名规则](docs/签名规则.html)。
+### 系统账号与跨工作区管理
+
+系统登录使用独立的邮箱和密码，不要求绑定或授权 1688 账号。登录时不填写工作区标识，会优先查找该邮箱的系统管理员账号；普通账号仍登录 `default`，其他工作区的普通账号可展开“指定工作区”填写标识。同邮箱的普通账号与系统账号并存时，显式指定工作区可选择对应的普通账号。
+
+先部署迁移 `079_platform_administrators.sql` 和前后端，再通过服务器命令显式启用系统管理员；迁移不会自动提升已有管理员。系统管理员的登录邮箱在所有系统管理员之间唯一，工作区 `super_admin` / `admin` 角色及 `*` 权限本身不会授予跨工作区能力。无需配置 `ALI1688_APP_KEY` 或 Token 才能创建、修改及登录系统账号。
+
+在项目发布目录中使用以下 Bash 命令更新现有管理员的名称、密码并启用跨工作区权限。填写该账号原来的邮箱与归属工作区标识可保留原 ID；数据库配置从 `.env.local` 读取。
+
+```bash
+read -r -p '管理员邮箱: ' CRM_ADMIN_EMAIL_INPUT
+read -r -p '账号归属工作区标识（如 default）: ' CRM_ADMIN_WORKSPACE_INPUT
+read -r -p '管理员显示名称: ' CRM_ADMIN_NAME_INPUT
+read -r -s -p '新密码（12–72 位，含字母和数字）: ' CRM_ADMIN_PASSWORD_INPUT
+printf '\n'
+CRM_ADMIN_EMAIL="$CRM_ADMIN_EMAIL_INPUT" CRM_ADMIN_PASSWORD="$CRM_ADMIN_PASSWORD_INPUT" \
+CRM_ADMIN_NAME="$CRM_ADMIN_NAME_INPUT" CRM_TENANT_SLUG="$CRM_ADMIN_WORKSPACE_INPUT" \
+CRM_PLATFORM_ADMIN=true npm run create-admin
+unset CRM_ADMIN_EMAIL_INPUT CRM_ADMIN_WORKSPACE_INPUT CRM_ADMIN_NAME_INPUT CRM_ADMIN_PASSWORD_INPUT
+```
+
+如需修改登录邮箱，同一命令额外设置 `CRM_ADMIN_USER_ID` 为原账号 UUID，并将 `CRM_ADMIN_EMAIL` 填为新邮箱；脚本按 ID 修改原记录，保持工作区、账号 ID 和已有业务关联，不会另建账号或移动数据。未提供 ID 时按“工作区＋邮箱”新增/更新账号；未设置 `CRM_PLATFORM_ADMIN` 会保留已有标记（新账号默认关闭），显式设为 `false` 可撤销全局管理能力。名称、密码、角色和标记在同一事务中保存并记录脱敏审计，修改后应重新登录；命令输出 ID、邮箱、名称和管理范围，不输出密码。
+
+系统管理员登录后，侧栏显示全部工作区，选择并点击“切换工作区”可查看及管理该工作区的业务数据和账号；账号自身仍保留原来的归属工作区。每次请求都验证数据库中的系统管理员标记，普通账号伪造工作区参数会被拒绝；切换后重新加载页面以清除旧工作区编辑器、店铺选择和 AI 会话状态。当前工作区只保存在当前浏览器标签页，会随退出登录清除；普通 JSON 请求、导出和 AI 流式请求使用相同工作区范围，写入与审计保留真实操作者。跨工作区操作沿用系统管理员自己的模型设置与免积分规则，不扣所选工作区团队的积分。
+
+登录密码可在账号归属工作区的“设置 → 账号权限”中找到自己的账号后重置；邮箱和系统管理员标记通过上述服务器命令维护，工作区管理员不能给自己授予全局权限或修改其他系统管理员。1688 授权仍独立属于各工作区：系统管理员切换工作区不会移动店铺、转移 Token 或绕过店铺账号归属保护。采集器连接在批准时固定所属工作区，浏览器之后切换不会改变其归属；跨区采集密钥及尚未执行的上架任务也会核实系统管理员当前状态，撤销全局能力后不能继续处理其他工作区。
+
+验证：在独立测试库应用迁移后运行 `npm run test:platform-admin`、`npm run test:users-admin`、`npm run test:team-credits`、`npm run test:1688-queue` 和 `npm run test:collector-connect`，采集器及发布网关均为模拟。启动 Vite 后设置 `PLAYWRIGHT_MODULE`，运行 `node scripts/verify-platform-admin-ui.mjs`，覆盖无 1688 登录、工作区读取/切换失败重试、重新加载、JSON/导出/流式请求范围、退出清理和 320/768/1024/1440 布局。
+
+### 1688 店铺连接
+
+商品应用直接保存平台已授权的持久 accessToken。在“设置 → 店铺授权”的商品应用区域点击“添加店铺”，粘贴 **1688 开放平台 → 当前商品应用 → 多用户授权 → 已确认用户 → 已授权token**，可选填写店铺名称后保存。保存期间只做本地格式校验、加密与数据库写入，不调用账号接口、不请求平台重新授权、不换取或刷新 OAuth 令牌。后续商品 API 请求由服务器签名并直接携带该 `access_token`。本地官方文档副本见 [API 授权](docs/api授权.html)、[API 调用](docs/api调用.html)、[签名规则](docs/签名规则.html)。
 
 已有店铺应从原连接的“更新 Token”替换凭据，保留连接 ID、原有账号资料和所有业务关联；请填写此店铺的 Token。新建连接不要求平台账号 ID，未知的 `ali_id` 保存为 NULL，不从商品、图片或名称猜测账号身份，因此依赖同卖家账号 ID 的跨应用购买关联仍只匹配已知身份的店铺。同应用的相同 Token 通过服务端摘要去重，重复保存和并发重试保留原连接；已有跨租户凭据和跨租户连接禁止覆盖。Token 采用 AES-GCM 加密，明文及摘要不回传列表、不进入审计正文或浏览器存储，密码框关闭后清空；保存失败时凭据、名称与审计一起回滚。持久 Token 不虚构到期时间，不设置定时 OAuth 刷新；平台撤销后可在原连接替换。
 
 启用工作区店铺归属保护的部署（已有 `tenants.ali1688_owner_id` / `tenant_1688_shops`）会从本地配置列出所属店铺，默认当前工作区主店铺；多店铺 Token 可选择其他已授权账号。保存时只接受当前工作区允许的账号，已存在的同应用/同账号连接原地更新，保留 ID 和业务关联，重复 Token 保留原所属店铺，不能借更新 Token 改变店铺归属。没有这些工作区配置的部署继续支持未知账号身份的直接保存。该过程不调用平台账号接口，不改变或停用数据库已有的工作区保护规则。
+
+“所属店铺”选择的是当前工作区内的账号归属，不会切换工作区。Token 决定 API 实际访问的平台账号，选择项决定系统内商品、任务及同卖家跨应用关联所用的账号；必须选择 Token 实际所属的店铺。可为列表中的账号新增连接，同账号已有连接则更新原记录；列表外的新账号需由管理员先配置当前工作区的授权范围，保存 Token 不会扩充权限。
+
+商品连接行提供“改名”，无需重新填写 Token，只修改系统显示名称并记录审计；并发改名冲突时提示刷新。各状态均可打开“删除”检查影响，确认后先停用再删除系统连接和列出的本地同步数据，正式产品保留，平台商品和订单不受影响。执行中/结果待核对的草稿、队列、Agent 任务及通过本系统发布的商品历史会阻止删除，可保留为停用状态。删除连接不移除工作区的账号授权配置，也不撤销平台 Token；同账号仍可能出现在“添加店铺”列表。改名、停用、删除需要 `integration:manage` 权限。本次界面与操作调整无新增迁移，需发布前后端才会生效。
+
+店铺记录验证：在独立测试库执行 `npm run test:connection-delete`，覆盖改名、版本冲突、凭据保留、租户/权限、执行任务与发布历史保护、删除及审计；启动 Vite 后设置 `PLAYWRIGHT_MODULE`，运行 `node scripts/verify-shop-record-ui.mjs` 验证真实设置页祖先样式下的按钮宽度、弹窗标题、改名/停用并删除、只读及 320/768/1024/1440 布局。该脚本与其他界面脚本依次执行，避免临时页面触发 Vite 热更新干扰另一场景。
 
 “测试连接”是单独的可选操作，只读取一条商品列表，支持没有商品的店铺，检查商品 API 是否可用，不调用 `alibaba.account.basic` 或作为保存的前置条件。签名、限流或接口权限错误不会自动把 Token 标记为失效；只有平台明确拒绝访问令牌才提示更新，旧 Token 的延迟失败不会影响已保存的新 Token。保存错误显示本地数据库/加密配置问题及诊断编号，升级时需执行全部待执行迁移（含 075、078）。
 

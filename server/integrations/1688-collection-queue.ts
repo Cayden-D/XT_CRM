@@ -84,7 +84,7 @@ async function finish(job:QueueJob,status:string,message:string,report:Json={}){
 }
 
 async function activeActor(job:QueueJob){
-  const actor=(await db.query("SELECT id,email::text,display_name FROM users WHERE id=$1 AND tenant_id=$2 AND status='active' AND deleted_at IS NULL",[job.actor_id,job.tenant_id])).rows[0]
+  const actor=(await db.query("SELECT id,email::text,display_name FROM users WHERE id=$1 AND (tenant_id=$2 OR is_platform_admin) AND status='active' AND deleted_at IS NULL",[job.actor_id,job.tenant_id])).rows[0]
   if(!actor)throw new IntegrationError('QUEUE_ACTOR','入队账号已停用，不能自动发布。',409)
   return actor
 }

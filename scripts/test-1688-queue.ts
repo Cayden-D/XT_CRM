@@ -7,6 +7,7 @@ const [{buildApp},{db},{saveConnection},{runClaimedCollectionQueueJob,recoverCol
 const app=await buildApp(),originalFetch=globalThis.fetch,tenant=(await db.query('INSERT INTO tenants(name,slug)VALUES($1,$2)RETURNING id',['queue fixture',`queue-${randomUUID()}`])).rows[0].id
 let imageRisk=false,vision=0,text=0,published=0,stopOnAgent=false,stopVision=0,uncertainPublish=false,manySkuSchema=false
 let disableQueue:()=>Promise<void>=async()=>{}
+let globalHome:string|undefined
 const schema={global:{systemParam:{catId:'101'}},data:{title:{fields:{label:'标题',required:true,maxLength:100}},primaryPicture:{fields:{label:'主图',required:true,maxItems:5}},description:{fields:{label:'详情',required:true}},catProp:{fields:{label:'属性',dataSource:[{name:'p-1',propertyId:1,label:'材质',required:true,dataSource:[{value:1,text:'棉'},{value:2,text:'涤纶'}]},{name:'p-2',propertyId:2,label:'功率',required:false,uiType:'input'},{name:'p-3',propertyId:3,label:'风量',required:false,uiType:'input'}]}},priceRange:{fields:{label:'报价',required:true,column:[{name:'pricerange_beginAmount',required:true,uiType:'cbunumber'},{name:'pricerange_price',required:true,uiType:'cbunumber'}]}}}}
 const response=(body:any)=>new Response(JSON.stringify(body),{status:200,headers:{'content-type':'application/json'}})
 globalThis.fetch=async(input,init)=>{
@@ -171,5 +172,20 @@ try{
   assert.match(sampled.message,/来源 SKU 图片抽查 37\/46 张/)
   const fullSkuDraft=(await db.query('SELECT data_body FROM integration_1688_publish_drafts WHERE id=$1',[sampled.draft_id])).rows[0]
   assert.equal(fullSkuDraft.data_body.formValues.skuTable.length,46)
+  // A system administrator keeps their real identity when queuing work in another workspace.
+  manySkuSchema=false
+  globalHome=(await db.query('INSERT INTO tenants(name,slug)VALUES($1,$2)RETURNING id',['系统管理测试',`system-queue-${randomUUID()}`])).rows[0].id
+  const globalActor=(await db.query("INSERT INTO users(tenant_id,email,display_name,status,is_platform_admin)VALUES($1,$2,'系统管理员','active',true)RETURNING id",[globalHome,`${randomUUID()}@fixture.local`])).rows[0].id
+  const globalJob=await fixture(7)
+  await db.query('UPDATE integration_1688_collection_queue_jobs SET actor_id=$2 WHERE id=$1',[globalJob.job.id,globalActor])
+  await runClaimedCollectionQueueJob(globalJob.job.id,globalJob.workerId)
+  const globalResult=(await db.query('SELECT status,message FROM integration_1688_collection_queue_jobs WHERE id=$1',[globalJob.job.id])).rows[0]
+  assert.equal(globalResult.status,'published',globalResult.message)
+  const withdrawn=await fixture(7),beforeWithdrawal=published
+  await db.query('UPDATE integration_1688_collection_queue_jobs SET actor_id=$2 WHERE id=$1',[withdrawn.job.id,globalActor])
+  await db.query('UPDATE users SET is_platform_admin=false WHERE id=$1',[globalActor])
+  await runClaimedCollectionQueueJob(withdrawn.job.id,withdrawn.workerId)
+  assert.equal((await db.query('SELECT status FROM integration_1688_collection_queue_jobs WHERE id=$1',[withdrawn.job.id])).rows[0].status,'blocked')
+  assert.equal(published,beforeWithdrawal)
   console.log(JSON.stringify({queueDefaultOff:'ok',multipleTargets:'ok',selectedShop:'ok',adjustedQuotes:'ok',saveOnly:'ok',transactionalEnqueue:'ok',categoryDefaults:'ok',categoryRecollect:'ok',imageScreening:'ok',safePublish:'ok',watermarkBlocked:'ok',missingStockBlocked:'ok',expiredLeaseNoRetry:'ok',safeScreeningRetry:'ok',disableCancelsQueued:'ok',stopBeforePublish:'ok',platformUnknownNoRetry:'ok',mockGatewayPublishCalls:published,livePlatformWrites:0,textCalls:text,visionCalls:vision}))
-}finally{globalThis.fetch=originalFetch;await db.query('DELETE FROM audit_logs WHERE tenant_id=$1',[tenant]);await db.query('DELETE FROM tenants WHERE id=$1',[tenant]);await app.close();await db.end()}
+}finally{globalThis.fetch=originalFetch;await db.query('DELETE FROM audit_logs WHERE tenant_id=$1',[tenant]);await db.query('DELETE FROM tenants WHERE id=$1',[tenant]);if(globalHome)await db.query('DELETE FROM tenants WHERE id=$1',[globalHome]);await app.close();await db.end()}

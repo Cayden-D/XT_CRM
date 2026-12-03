@@ -31,10 +31,11 @@ export type IntegrationOperation = { id:string;api_name:string;outcome:string;er
 export type CategoryOption = { categoryID:string|number;name:string;categoryType?:number }
 export const getShopConnections = () => request<{data:ShopConnection[];configured:boolean}>(`${base}/connections`)
 export const testShopConnection = (id:string) => post(`/connections/${id}/test`)
-export type ShopConnectionUsage = { status:string; display_name:string; listings:number; bound:number; published:number; drafts:number; queue_jobs:number; agent_jobs:number }
+export type ShopConnectionUsage = { status:string; display_name:string; active_jobs:number; listings:number; bound:number; published:number; drafts:number; queue_jobs:number; agent_jobs:number }
 export const getShopConnectionUsage = (id:string) => request<{data:ShopConnectionUsage}>(`${base}/connections/${id}/usage`)
 export const deleteShopConnection = (id:string) => request<{data:{deleted:boolean}}>(`${base}/connections/${id}`,{method:'DELETE'})
 export const disableShopConnection = (id:string) => post(`/connections/${id}/disable`)
+export const renameShopConnection=(id:string,name:string,expectedName:string)=>request<{data:{id:string;display_name:string}}>(`${base}/connections/${id}`,{method:'PATCH',body:JSON.stringify({name,expectedName})})
 export type SyncWindow = { from:string|null; to:string }
 /** One page of 平台商品 sync; page 1 picks the window (incremental needs an earlier completed sync, else it reads everything). */
 export const syncShopPage = (id:string,body:{pageNo:number;mode:'full'|'incremental';window?:SyncWindow;total?:number}) => post<{data:{count:number;total:number;pageNo:number;hasMore:boolean;mode:'full'|'incremental';window:SyncWindow;completed:boolean}}>(`/connections/${id}/sync`,body)

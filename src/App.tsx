@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import { LogOut, Menu, Sparkles } from 'lucide-react'
 import AgentQueueSettings from './AgentQueueSettings'
 import LoginPage from './LoginPage'
+import WorkspaceSwitcher from './WorkspaceSwitcher'
 import CustomersPage from './CustomersPage'
 import ProductCatalogPage from './ProductCatalogPage'
 import DashboardPage from './DashboardPage'
@@ -36,6 +37,7 @@ function Sidebar({ route, open, close, user, onLogout }: { route: Route; open: b
       <div className="brand"><div className="brand-mark"><span /></div><b>销途</b></div>
       <nav aria-label="主导航">{items.filter(s => !s.bottom).map(link)}</nav>
       <div className="sidebar-foot">
+        {user.platformAdmin&&<WorkspaceSwitcher user={user}/>}
         {items.filter(s => s.bottom).map(link)}
         <div className="profile"><div className="avatar">{user.displayName.slice(0, 1)}</div><b>{user.displayName}</b><button className="logout-button" onClick={onLogout} title="退出登录" aria-label="退出登录"><LogOut size={16} /></button></div>
       </div>

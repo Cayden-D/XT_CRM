@@ -1,30 +1,20 @@
-import bcrypt from 'bcryptjs'
 import { z } from 'zod'
 import { db } from '../server/db.js'
-
-const input = z.object({
-  CRM_ADMIN_EMAIL: z.string().email().default('admin@local.crm'),
-  CRM_ADMIN_PASSWORD: z.string().min(12),
-  CRM_ADMIN_NAME: z.string().min(1).default('系统管理员'),
-  CRM_TENANT_SLUG: z.string().default('default'),
-}).parse(process.env)
+import { saveAdminAccount } from '../server/admin-account.js'
 
 try {
-  const passwordHash = await bcrypt.hash(input.CRM_ADMIN_PASSWORD, 12)
-  const result = await db.query<{ id: string }>(`
-    INSERT INTO users (tenant_id, email, password_hash, display_name, status)
-    SELECT id, $1, $2, $3, 'active' FROM tenants WHERE slug = $4
-    ON CONFLICT (tenant_id, email) DO UPDATE SET password_hash = excluded.password_hash,
-      display_name = excluded.display_name, status = 'active', deleted_at = NULL
-    RETURNING id
-  `, [input.CRM_ADMIN_EMAIL.toLowerCase(), passwordHash, input.CRM_ADMIN_NAME, input.CRM_TENANT_SLUG])
-  if (!result.rows[0]) throw new Error('Tenant not found')
-  await db.query(`
-    INSERT INTO user_roles (user_id, role_id)
-    SELECT $1, r.id FROM roles r JOIN tenants t ON t.id = r.tenant_id
-    WHERE t.slug = $2 AND r.code = 'super_admin' ON CONFLICT DO NOTHING
-  `, [result.rows[0].id, input.CRM_TENANT_SLUG])
-  console.log(`Admin user ready: ${input.CRM_ADMIN_EMAIL}`)
-} finally {
-  await db.end()
-}
+  const input=z.object({
+    CRM_ADMIN_EMAIL:z.string().trim().email().max(255).default('admin@local.crm'),
+    CRM_ADMIN_PASSWORD:z.string().min(12).max(72).refine(v=>/[A-Za-z]/.test(v)&&/\d/.test(v),'密码需包含字母和数字'),
+    CRM_ADMIN_NAME:z.string().trim().min(1).max(80).default('系统管理员'),
+    CRM_TENANT_SLUG:z.string().min(1).max(80).default('default'),
+    CRM_ADMIN_USER_ID:z.string().uuid().optional(),
+    CRM_PLATFORM_ADMIN:z.enum(['true','false']).optional(),
+  }).parse(process.env)
+  const user=await saveAdminAccount({email:input.CRM_ADMIN_EMAIL.toLowerCase(),password:input.CRM_ADMIN_PASSWORD,name:input.CRM_ADMIN_NAME,tenantSlug:input.CRM_TENANT_SLUG,userId:input.CRM_ADMIN_USER_ID,platformAdmin:input.CRM_PLATFORM_ADMIN===undefined?undefined:input.CRM_PLATFORM_ADMIN==='true'})
+  console.log(JSON.stringify({id:user.id,email:user.email,name:user.display_name,scope:user.is_platform_admin?'全部工作区':'所属工作区'}))
+} catch(error) {
+  // Zod's complete diagnostic can contain the input; report field paths only, never passwords or SQL parameters.
+  console.error(error instanceof z.ZodError?`账号配置不正确：${error.issues.map(i=>i.path.join('.')).join('、')}`:'管理员更新失败，请检查工作区、账号 ID、邮箱唯一性及数据库迁移。')
+  process.exitCode=1
+} finally {await db.end()}
