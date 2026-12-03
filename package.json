@@ -62,7 +62,8 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "test:1688-listing-sync": "tsx scripts/test-1688-listing-sync.ts",
-    "test:connection-delete": "tsx scripts/test-connection-delete.ts"
+    "test:connection-delete": "tsx scripts/test-connection-delete.ts",
+    "test:console-token-workspace": "tsx scripts/test-console-token-workspace.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.3.0",
