@@ -5,6 +5,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { db } from '../db.js'
 import { requirePermission } from '../auth.js'
+import { collectedPriceBounds } from '../integrations/collected-quantity-pricing.js'
 import { adjustedCollectorPrices } from '../integrations/collector-pricing.js'
 import { collectionQueueMessage, IntegrationError } from '../integrations/1688.js'
 import { collectorExtensionZip } from '../integrations/collector-extension.js'
@@ -125,7 +126,7 @@ export async function productCollectionRoutes(app:FastifyInstance){
     if(search){values.push(`%${search.replace(/[\\%_]/g,m=>`\\${m}`)}%`);where.push(`(cp.title ILIKE $${values.length} OR cp.source_product_id ILIKE $${values.length})`)}
     if(source){values.push(source);where.push(`cp.source=$${values.length}`)}
     if(status){values.push(status);where.push(`cp.processing_status=$${values.length}`)}
-    const base=`SELECT cp.id,cp.source,cp.source_product_id,cp.source_url,cp.title,cp.main_image_url,cp.seller_name,cp.processing_status,cp.product_id,cp.collected_at,cp.updated_at,
+    const base=`SELECT cp.id,cp.source,cp.source_product_id,cp.source_url,cp.title,cp.main_image_url,cp.seller_name,cp.processing_status,cp.product_id,cp.collected_at,cp.updated_at,cp.currency,cp.price_min,cp.price_max,cp.attributes,
         u.display_name AS collector_name,q.status AS queue_status,q.message AS queue_message,${stageSql} AS stage,
         (SELECT count(*)::int FROM collected_product_variants v WHERE v.collected_product_id=cp.id) AS variant_count,
         (SELECT min(price) FROM collected_product_variants v WHERE v.collected_product_id=cp.id) AS min_price,(SELECT max(price) FROM collected_product_variants v WHERE v.collected_product_id=cp.id) AS max_price
@@ -139,7 +140,7 @@ export async function productCollectionRoutes(app:FastifyInstance){
     // Stage counts ignore the stage filter so each tab shows what it would return.
     const facets=(await db.query(`SELECT count(*)::int AS all,${['pending','queue','attention','promoted','published'].map(k=>`count(*) FILTER(WHERE stage='${k}')::int AS ${k}`).join(',')} FROM (${base}) c`,values)).rows[0]
     const total=stage?facets[stage]:facets.all
-    return{data:rows.map(({total_count:_t,...row})=>({...row,queue_message:collectionQueueMessage(row.queue_message)})),total,page,pageSize,facets}
+    return{data:rows.map(({total_count:_t,price_min,price_max,attributes,...row})=>{const bounds=collectedPriceBounds({currency:row.currency,price_min,price_max,attributes});return {...row,min_price:row.variant_count?row.min_price:bounds.min,max_price:row.variant_count?row.max_price:bounds.max,queue_message:collectionQueueMessage(row.queue_message)}}),total,page,pageSize,facets}
   })
 
   app.get('/:id',{preHandler:requirePermission('collection:read')},async(request,reply)=>{const id=idSchema.safeParse(request.params);if(!id.success)return reply.code(400).send({error:'VALIDATION_ERROR'});await recoverCollectionQueue(request.authUser.tenantId);const product=(await db.query('SELECT cp.*,q.status AS queue_status,q.message AS queue_message FROM collected_products cp LEFT JOIN LATERAL (SELECT status,message FROM integration_1688_collection_queue_jobs WHERE collected_product_id=cp.id ORDER BY created_at DESC LIMIT 1) q ON true WHERE cp.id=$1 AND cp.tenant_id=$2',[id.data.id,request.authUser.tenantId])).rows[0];if(!product)return reply.code(404).send({error:'NOT_FOUND'});const variants=await db.query('SELECT * FROM collected_product_variants WHERE collected_product_id=$1 ORDER BY position',[id.data.id]);return{data:{product:{...product,queue_message:collectionQueueMessage(product.queue_message)},variants:variants.rows}}})
@@ -194,7 +195,9 @@ export async function productCollectionRoutes(app:FastifyInstance){
       }
       const percent=d.priceAdjustmentPercent??Number(previous?.price_adjustment_percent??0)
       const pricing=adjustedCollectorPrices(percent)
-      const min=pricing.price(d.priceMin),max=pricing.price(d.priceMax),attributes=pricing.attributes(d.attributes,min,max)
+      const bounds=collectedPriceBounds({currency:d.currency,price_min:d.priceMin,price_max:d.priceMax,attributes:d.attributes})
+      if(bounds.min!=null&&bounds.max!=null&&bounds.min>bounds.max)throw new IntegrationError('COLLECTOR_PRICE_CONFLICT','商品价格区间与阶梯报价不一致，请核对后重新采集。',400)
+      const min=pricing.price(d.priceMin??bounds.min),max=pricing.price(d.priceMax??bounds.max),attributes=pricing.attributes(d.attributes,min,max)
       const product=(await client.query(`INSERT INTO collected_products(
           tenant_id,source,source_product_id,source_url,title,main_image_url,gallery_images,detail_images,video_url,description_url,currency,
           price_min,price_max,attributes,sku_props,seller_name,seller_id,category_path,source_category_id,source_category_attributes,tags,

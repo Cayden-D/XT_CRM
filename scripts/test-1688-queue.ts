@@ -5,7 +5,7 @@ process.env.DASHSCOPE_API_KEY='queue-fixture-key'
 process.env.DASHSCOPE_BASE_URL='https://queue-fixture.invalid/compatible-mode/v1'
 const [{buildApp},{db},{saveConnection},{runClaimedCollectionQueueJob,recoverCollectionQueue},{collectedCategoryDefaults}]=await Promise.all([import('../server/app.js'),import('../server/db.js'),import('../server/integrations/1688.js'),import('../server/integrations/1688-collection-queue.js'),import('../server/integrations/1688-collected-attributes.js')])
 const app=await buildApp(),originalFetch=globalThis.fetch,tenant=(await db.query('INSERT INTO tenants(name,slug)VALUES($1,$2)RETURNING id',['queue fixture',`queue-${randomUUID()}`])).rows[0].id
-let imageRisk=false,vision=0,text=0,published=0,stopOnAgent=false,stopVision=0,uncertainPublish=false,manySkuSchema=false
+let imageRisk=false,vision=0,text=0,published=0,stopOnAgent=false,stopVision=0,uncertainPublish=false,manySkuSchema=false,quantityOnlySchema=false
 let disableQueue:()=>Promise<void>=async()=>{}
 let globalHome:string|undefined
 const schema={global:{systemParam:{catId:'101'}},data:{title:{fields:{label:'标题',required:true,maxLength:100}},primaryPicture:{fields:{label:'主图',required:true,maxItems:5}},description:{fields:{label:'详情',required:true}},catProp:{fields:{label:'属性',dataSource:[{name:'p-1',propertyId:1,label:'材质',required:true,dataSource:[{value:1,text:'棉'},{value:2,text:'涤纶'}]},{name:'p-2',propertyId:2,label:'功率',required:false,uiType:'input'},{name:'p-3',propertyId:3,label:'风量',required:false,uiType:'input'}]}},priceRange:{fields:{label:'报价',required:true,column:[{name:'pricerange_beginAmount',required:true,uiType:'cbunumber'},{name:'pricerange_price',required:true,uiType:'cbunumber'}]}}}}
@@ -23,8 +23,14 @@ globalThis.fetch=async(input,init)=>{
   assert.ok(url.startsWith('https://gw.open.1688.com/openapi/'),'unexpected external request')
   if(url.includes('alibaba.new.product.getSchema'))return response({result:{success:true,bizData:manySkuSchema?{
     ...schema,data:{...schema.data,saleProp:{fields:{dataSource:[{name:'p-21',label:'颜色',required:true,customizable:true,supportImg:true}]}}},
-  }:schema}})
-  if(url.includes('alibaba.new.product.add')){published++;if(uncertainPublish)throw new Error('fixture platform timeout');return response({result:{success:true,bizData:{dataJson:JSON.stringify({itemId:String(990000+published),offerStatus:'auditing'})}}})}
+  }:quantityOnlySchema?{...schema,data:{...schema.data,quotationType:{fields:{value:{value:'1',text:'按产品规格报价'},dataSource:[{value:'1',text:'按产品规格报价'},{value:'2',text:'按产品数量报价'}]}}}}:schema}})
+  if(url.includes('alibaba.new.product.add')){
+    if(quantityOnlySchema){
+      const encoded=new URLSearchParams(String(init?.body)).get('dataBody'),posted=JSON.parse(encoded||'{}'),form=posted.data??posted.formValues
+      assert.equal(String(form.quotationType?.value??form.quotationType),'2','gateway receives quantity pricing')
+      assert.equal(Number(form.beginAmount),Number(form.priceRange[0].pricerange_beginAmount),'gateway receives the source minimum order')
+    }
+    published++;if(uncertainPublish)throw new Error('fixture platform timeout');return response({result:{success:true,bizData:{dataJson:JSON.stringify({itemId:String(990000+published),offerStatus:'auditing'})}}})}
   throw new Error('unexpected gateway endpoint')
 }
 try{
@@ -143,6 +149,59 @@ try{
     JOIN integration_1688_publish_drafts d ON d.id=j.draft_id JOIN products p ON p.id=j.product_id JOIN product_variants v ON v.product_id=p.id WHERE j.id=$1`,[selectedJob])).rows[0]
   assert.deepEqual([listed.status,listed.connection_id,Number(listed.base_price),Number(listed.unit_price)],['published',other.id,13.81,13.81])
   assert.deepEqual(listed.data_body.formValues.priceRange.map((tier:any)=>tier.pricerange_price),[13.81,11.06])
+  // Products without sale variants publish with product-level quantity prices, without invented SKUs or stock.
+  quantityOnlySchema=true
+  const noSkuPayload={...payload,sourceProductId:randomUUID(),title:'无规格阶梯报价商品',targetConnectionId:other.id,variants:[],skuProps:[],priceMin:undefined,priceMax:undefined,attributes:{材质:'棉',阶梯价格:'¥5.60 (1000 pieces) / ¥5.10 (10000 pieces)'},priceAdjustmentPercent:10}
+  async function runImported(id:string){
+    const workerId=randomUUID(),job=(await db.query("UPDATE integration_1688_collection_queue_jobs SET status='processing',worker_id=$2,lease_until=now()+interval '1 hour',attempts=1 WHERE collected_product_id=$1 RETURNING id",[id,workerId])).rows[0]
+    await runClaimedCollectionQueueJob(job.id,workerId)
+    return (await db.query('SELECT * FROM integration_1688_collection_queue_jobs WHERE id=$1',[job.id])).rows[0]
+  }
+  const noSku=await importProduct(noSkuPayload);assert.equal(noSku.statusCode,201,noSku.body)
+  const noSkuId=noSku.json().data.id
+  const normalized=(await db.query('SELECT price_min,price_max,attributes FROM collected_products WHERE id=$1',[noSkuId])).rows[0]
+  assert.deepEqual([Number(normalized.price_min),Number(normalized.price_max)],[5.61,6.16],'inferred bounds adjusted exactly once')
+  const noSkuCard=(await app.inject({method:'GET',url:'/api/product-collections?search='+encodeURIComponent(noSkuPayload.title),headers:{authorization:`Bearer ${token}`}})).json().data[0]
+  assert.equal(noSkuCard.variant_count,0);assert.deepEqual([Number(noSkuCard.min_price),Number(noSkuCard.max_price)],[5.61,6.16])
+  const quantityJob=await runImported(noSkuId);assert.equal(quantityJob.status,'published',quantityJob.message)
+  const quantityProduct=(await db.query('SELECT base_price FROM products WHERE id=$1',[quantityJob.product_id])).rows[0]
+  assert.equal(Number(quantityProduct.base_price),6.16,'base price follows the first quantity tier, not the cheapest bulk tier')
+  assert.equal((await db.query('SELECT count(*)::int n FROM product_variants WHERE product_id=$1',[quantityJob.product_id])).rows[0].n,0)
+  const quantityDraft=(await db.query('SELECT data_body FROM integration_1688_publish_drafts WHERE id=$1',[quantityJob.draft_id])).rows[0].data_body.formValues
+  assert.equal(quantityDraft.quotationType.value,'2');assert.equal(quantityDraft.skuTable,undefined)
+  assert.deepEqual(quantityDraft.priceRange,[{pricerange_beginAmount:1000,pricerange_price:6.16},{pricerange_beginAmount:10000,pricerange_price:5.61}])
+  // Existing records missing product bounds can be retried using their already saved ladder, without re-collecting.
+  const old=await importProduct({...noSkuPayload,sourceProductId:randomUUID(),priceAdjustmentPercent:0})
+  const oldId=old.json().data.id
+  await db.query('UPDATE collected_products SET price_min=NULL,price_max=NULL WHERE id=$1',[oldId])
+  const legacyCard=(await app.inject({method:'GET',url:'/api/product-collections?search='+encodeURIComponent(noSkuPayload.title),headers:{authorization:`Bearer ${token}`}})).json().data.find((p:any)=>p.id===oldId)
+  assert.deepEqual([Number(legacyCard.min_price),Number(legacyCard.max_price)],[5.1,5.6])
+  assert.equal((await db.query('SELECT price_min FROM collected_products WHERE id=$1',[oldId])).rows[0].price_min,null,'reading old prices does not rewrite the source')
+  const oldQueue=(await db.query("UPDATE integration_1688_collection_queue_jobs SET status='blocked',message='自动上品需要明确的 SKU 价格、库存' WHERE collected_product_id=$1 RETURNING id",[oldId])).rows[0]
+  assert.equal((await request('POST',`/agent/queue-jobs/${oldQueue.id}/retry`)).statusCode,200)
+  assert.equal((await runImported(oldId)).status,'published')
+  const flat=await importProduct({...noSkuPayload,sourceProductId:randomUUID(),priceMin:8.8,priceMax:8.8,attributes:{材质:'棉'},priceAdjustmentPercent:0})
+  const flatJob=await runImported(flat.json().data.id);assert.equal(flatJob.status,'published',flatJob.message)
+  const flatDraft=(await db.query('SELECT data_body FROM integration_1688_publish_drafts WHERE id=$1',[flatJob.draft_id])).rows[0].data_body.formValues
+  assert.deepEqual(flatDraft.priceRange,[{pricerange_beginAmount:2,pricerange_price:8.8}])
+  const singleTier=await importProduct({...noSkuPayload,sourceProductId:randomUUID(),attributes:{材质:'棉',阶梯价格:'¥5.60 (1000 pieces)'},priceAdjustmentPercent:0})
+  const singleTierJob=await runImported(singleTier.json().data.id);assert.equal(singleTierJob.status,'published',singleTierJob.message)
+  const singleTierDraft=(await db.query('SELECT data_body FROM integration_1688_publish_drafts WHERE id=$1',[singleTierJob.draft_id])).rows[0].data_body.formValues
+  assert.deepEqual(singleTierDraft.priceRange,[{pricerange_beginAmount:1000,pricerange_price:5.6}],'single-tier minimum quantity is retained')
+  for(const bad of [
+    {priceMin:undefined,priceMax:undefined,attributes:{材质:'棉'}},
+    {priceMin:5.1,priceMax:5.6,attributes:{材质:'棉'}},
+    {priceMin:0,priceMax:8,attributes:{材质:'棉'}},
+    {currency:'USD'},
+    {attributes:{材质:'棉',阶梯价格:'+¥5 (1000 pieces)'}},
+    {skuProps:[{name:'颜色',values:[{name:'红色'}]}]},
+  ]){
+    const before:number=published
+    const result=await importProduct({...noSkuPayload,sourceProductId:randomUUID(),...bad})
+    assert.equal(result.statusCode,201,result.body)
+    const job=await runImported(result.json().data.id);assert.equal(job.status,'blocked',job.message);assert.equal(job.product_id,null);assert.equal(published,before)
+  }
+  quantityOnlySchema=false
   const savedOnly={...payload,sourceProductId:randomUUID(),targetConnectionId:null,priceAdjustmentPercent:-20}
   for(let i=0;i<2;i++){
     const saved=await importProduct(savedOnly)
@@ -187,5 +246,5 @@ try{
   await runClaimedCollectionQueueJob(withdrawn.job.id,withdrawn.workerId)
   assert.equal((await db.query('SELECT status FROM integration_1688_collection_queue_jobs WHERE id=$1',[withdrawn.job.id])).rows[0].status,'blocked')
   assert.equal(published,beforeWithdrawal)
-  console.log(JSON.stringify({queueDefaultOff:'ok',multipleTargets:'ok',selectedShop:'ok',adjustedQuotes:'ok',saveOnly:'ok',transactionalEnqueue:'ok',categoryDefaults:'ok',categoryRecollect:'ok',imageScreening:'ok',safePublish:'ok',watermarkBlocked:'ok',missingStockBlocked:'ok',expiredLeaseNoRetry:'ok',safeScreeningRetry:'ok',disableCancelsQueued:'ok',stopBeforePublish:'ok',platformUnknownNoRetry:'ok',mockGatewayPublishCalls:published,livePlatformWrites:0,textCalls:text,visionCalls:vision}))
+  console.log(JSON.stringify({queueDefaultOff:'ok',multipleTargets:'ok',selectedShop:'ok',adjustedQuotes:'ok',quantityOnlyQuotes:'ok',singlePrice:'ok',noInventedSkuOrStock:'ok',legacyQuantityRetry:'ok',missingAndAmbiguousPriceBlocked:'ok',saveOnly:'ok',transactionalEnqueue:'ok',categoryDefaults:'ok',categoryRecollect:'ok',imageScreening:'ok',safePublish:'ok',watermarkBlocked:'ok',missingStockBlocked:'ok',expiredLeaseNoRetry:'ok',safeScreeningRetry:'ok',disableCancelsQueued:'ok',stopBeforePublish:'ok',platformUnknownNoRetry:'ok',mockGatewayPublishCalls:published,livePlatformWrites:0,textCalls:text,visionCalls:vision}))
 }finally{globalThis.fetch=originalFetch;await db.query('DELETE FROM audit_logs WHERE tenant_id=$1',[tenant]);await db.query('DELETE FROM tenants WHERE id=$1',[tenant]);if(globalHome)await db.query('DELETE FROM tenants WHERE id=$1',[globalHome]);await app.close();await db.end()}

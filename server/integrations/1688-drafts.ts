@@ -28,7 +28,7 @@ function withDetail(platform:unknown,content:string){
   const list=Array.isArray(base.detailList)&&base.detailList.length?base.detailList:[{id:'0',title:'图文详情',isRequired:true}]
   return {...base,detailList:list.map((item:Json,index:number)=>index===0?{...item,content,contentUrl:null}:item)}
 }
-export async function createDraftFromProduct(input:{tenantId:string;actorId:string;requestId:string;connectionId:string;product:Json;catId:string;scene:'cbu'|'popular'|'industry'|'processing';reuse?:boolean}){
+export async function createDraftFromProduct(input:{tenantId:string;actorId:string;requestId:string;connectionId:string;product:Json;catId:string;scene:'cbu'|'popular'|'industry'|'processing';reuse?:boolean;quantityPricing?:boolean}){
   const {tenantId,actorId,requestId,connectionId,product:storedProduct,catId,scene}=input
   const product=(await resolveLibraryImages([storedProduct],tenantId))[0]
   if(input.reuse){
@@ -44,8 +44,18 @@ export async function createDraftFromProduct(input:{tenantId:string;actorId:stri
   const maxImages=Number(schema.data.primaryPicture?.fields?.maxItems||10)
   // Quantity tiers of the product (from the collected ladder or entered by hand), lowest quantity first; at most three.
   const tiers=(await db.query('SELECT min_quantity,unit_price FROM product_prices WHERE product_id=$1 AND tenant_id=$2 AND customer_level IS NULL ORDER BY min_quantity LIMIT 3',[product.id,tenantId])).rows
-  const formValues={...defaults,title:product.name,primaryPicture:{imageList:(product.images||[]).slice(0,maxImages).map((url:string)=>({url}))},description:withDetail(defaults.description,product.description||''),...(schema.data.priceRange?{priceRange:tiers.length?wholesaleRanges(tiers.map(t=>({pricerange_beginAmount:Number(t.min_quantity),pricerange_price:Number(t.unit_price)}))):[{pricerange_beginAmount:MIN_WHOLESALE,pricerange_price:Number(product.base_price)}]}:{}),...(Object.keys(category).length?{catProp:{...(defaults.catProp||{}),...category}}:{})}
+  const formValues:Json={...defaults,title:product.name,primaryPicture:{imageList:(product.images||[]).slice(0,maxImages).map((url:string)=>({url}))},description:withDetail(defaults.description,product.description||''),...(schema.data.priceRange?{priceRange:tiers.length?wholesaleRanges(tiers.map(t=>({pricerange_beginAmount:Number(t.min_quantity),pricerange_price:Number(t.unit_price)}))):[{pricerange_beginAmount:MIN_WHOLESALE,pricerange_price:Number(product.base_price)}]}:{}),...(Object.keys(category).length?{catProp:{...(defaults.catProp||{}),...category}}:{})}
   const variants=await loadReviewedVariants(tenantId,product.id)
+  if(input.quantityPricing){
+    if(variants.length||!schema.data.priceRange)throw new IntegrationError('QUANTITY_QUOTE_UNSUPPORTED','该商品或平台类目不支持无 SKU 按数量报价，请人工核对。',400)
+    const fields=schema.data.quotationType?.fields,current=formValues.quotationType
+    const selected=current&&typeof current==='object'?current.value:current
+    if(fields){
+      const choice=Array.isArray(fields.dataSource)?fields.dataSource.find((v:Json)=>String(v.value)==='2'):null
+      if((Array.isArray(fields.dataSource)&&fields.dataSource.length&&!choice)||((fields.readonly===true||fields.visible===false)&&String(selected??'2')!=='2'))throw new IntegrationError('QUANTITY_QUOTE_UNSUPPORTED','该类目当前只能按规格报价，请人工核对销售规格。',400)
+      if(fields.readonly!==true&&fields.visible!==false)formValues.quotationType={value:choice?.value??'2',text:choice?.text??'按产品数量报价'}
+    }
+  }
   const dimensions=saleDimensions(schema)
   const mapping=Object.fromEntries(dimensions.filter(d=>variants.length&&variants.every(v=>typeof v.attributes?.[d.label]==='string'&&v.attributes[d.label].trim())).map(d=>[d.name,d.label]))
   if(variants.length&&Object.keys(mapping).length){

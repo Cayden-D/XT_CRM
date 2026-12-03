@@ -34,12 +34,8 @@ import { publishDraft } from '../routes/1688.js'
 
 type Json=Record<string,any>
 type QueueJob={id:string;tenant_id:string;connection_id:string;collected_product_id:string;actor_id:string;source_updated_at:Date;attempts:number;worker_id:string;draft_id:string|null;report:Json|null}
-/** Ladder price text written by the collector; up to three increasing tiers (what a 1688 quantity quote takes). */
-export function ladderTiers(text:unknown){
-  if(typeof text!=='string')return []
-  const tiers=[...text.matchAll(/¥\s*(\d+(?:\.\d+)?)\s*\((\d+)\s*pieces?\)/gi)].map(m=>({price:Number(m[1]),quantity:Number(m[2])})).filter(t=>t.price>0&&Number.isInteger(t.quantity)&&t.quantity>0).sort((a,b)=>a.quantity-b.quantity)
-  return tiers.filter((t,i)=>i===0||t.quantity>tiers[i-1].quantity).slice(0,3)
-}
+import { ladderTiers, quantityQuote } from './collected-quantity-pricing.js'
+export { ladderTiers } from './collected-quantity-pricing.js'
 const escapeHtml=(value:string)=>value.replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]!))
 const sourceSku=(source:Json)=>`COL-${createHash('sha256').update(`${source.tenant_id}:${source.source}:${source.source_product_id}`).digest('hex').slice(0,24).toUpperCase()}`
 
@@ -57,7 +53,8 @@ export async function enqueueCollectedProduct(client:PoolClient,source:Json,acto
 
 function checkedSource(source:Json,variants:Json[]){
   if(source.source!=='1688'||!/^[0-9]{1,20}$/.test(String(source.source_category_id||'')))throw new IntegrationError('QUEUE_CATEGORY','来源类目 ID 缺失或不适用于 1688 发布，请人工核对。',400)
-  if(source.currency!=='CNY'||!variants.length)throw new IntegrationError('QUEUE_PRICE','自动上品需要人民币报价和明确的 SKU 价格、库存；请人工核对。',400)
+  if(source.currency!=='CNY')throw new IntegrationError('QUEUE_PRICE','自动上品需要人民币报价，请人工核对币种。',400)
+  if(!variants.length)quantityQuote(source)
   if(variants.some(v=>v.price==null||v.stock==null||!Number.isFinite(Number(v.price))||Number(v.price)<=0||!Number.isInteger(Number(v.stock))||Number(v.stock)<0))throw new IntegrationError('QUEUE_SKU','来源 SKU 价格或库存缺失、非整数或不合法，请人工核对。',400)
   if(!source.main_image_url||!Array.isArray(source.gallery_images)||!Array.isArray(source.detail_images)||!source.detail_images.length)throw new IntegrationError('QUEUE_IMAGES','来源主图或详情图缺失，不能自动上品。',400)
   const sample=publishingImageSample({primaryPicture:[source.main_image_url,...source.gallery_images],description:source.detail_images,skuTable:variants.map(v=>v.image_url)})
@@ -350,7 +347,7 @@ async function processJob(job:QueueJob){
     const locked=(await client.query('SELECT * FROM collected_products WHERE id=$1 AND tenant_id=$2 FOR UPDATE',[source.id,job.tenant_id])).rows[0]
     if(!locked||locked.product_id||new Date(locked.updated_at).getTime()!==new Date(job.source_updated_at).getTime())throw new IntegrationError('QUEUE_SOURCE_CHANGED','筛查期间采集商品已变化，本次未发布。',409)
     const description=`<p>${escapeHtml(source.title)}</p>${images.details.map(url=>`<p><img src="${escapeHtml(url)}" alt="商品详情"></p>`).join('')}`
-    const price=Math.min(...variants.map(v=>Number(v.price)))
+    const price=variants.length?Math.min(...variants.map(v=>Number(v.price))):quantityQuote(source).price
     product=(await client.query(`INSERT INTO products(tenant_id,sku,name,category,description,specifications,base_price,base_currency,status,images,detail_images)VALUES($1,$2,$3,$4,$5,$6,$7,'CNY','active',$8,$9) RETURNING *`,[job.tenant_id,sourceSku(source),source.title.slice(0,200),source.category_path?.slice(0,120)||null,description,JSON.stringify(source.attributes||{}),price,JSON.stringify([...new Set([images.main,...images.gallery])]),JSON.stringify(images.details)])).rows[0]
     // The source listing's ladder ("¥39.00 (2 pieces) / ¥35.00 (10 pieces)") becomes the product's quantity price tiers.
     for(const tier of ladderTiers(source.attributes?.['阶梯价格']))await client.query('INSERT INTO product_prices(tenant_id,product_id,min_quantity,unit_price)VALUES($1,$2,$3,$4)',[job.tenant_id,product.id,tier.quantity,tier.price])
@@ -362,7 +359,7 @@ async function processJob(job:QueueJob){
     await client.query("UPDATE integration_1688_collection_queue_jobs SET phase='materializing',product_id=$2,report=$3::jsonb,updated_at=now() WHERE id=$1 AND worker_id=$4 AND status='processing'",[job.id,product.id,JSON.stringify(report),job.worker_id])
     await client.query('COMMIT')
   }catch(error){await client.query('ROLLBACK');if((error as {code?:string}).code==='23505')throw new IntegrationError('QUEUE_SKU_CONFLICT','来源商品货号已存在，请人工核对重复商品。',409);throw error}finally{client.release()}
-  const draft=await createDraftFromProduct({tenantId:job.tenant_id,actorId:job.actor_id,requestId:job.id,connectionId:job.connection_id,product,catId:String(source.source_category_id),scene:'cbu',reuse:true})
+  const draft=await createDraftFromProduct({tenantId:job.tenant_id,actorId:job.actor_id,requestId:job.id,connectionId:job.connection_id,product,catId:String(source.source_category_id),scene:'cbu',reuse:true,quantityPricing:!variants.length})
   await publishThroughAgent(job,draft,actor,report,Boolean(report.imagesUnchecked))
 }
 

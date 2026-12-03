@@ -391,6 +391,8 @@ unset CRM_ADMIN_EMAIL_INPUT CRM_ADMIN_WORKSPACE_INPUT CRM_ADMIN_NAME_INPUT CRM_A
 
 采集结果会按来源商品 ID 幂等更新，完整保留标题、主图、详情图、视频、卖家、源类目、商品属性、价格区间、SKU 维度、规格价格、库存和原始商品快照，作为后续 AI 清洗与官方接口发布的输入。重新生成采集密钥会立即吊销旧密钥。
 
+采集后自动上架支持无 SKU 的真实单品：有明确人民币单价或完整阶梯报价时使用按数量报价，保留阶梯起订量，不虚构规格或库存。第一起订档的单价作为系统产品基础价；有真实 SKU 时仍逐项校验价格和库存。只有不明确的价格区间、定制加价项、缺失价格或未采全的规格组合会提示人工核对，平台必填项仍需满足。采集卡片可直接展示商品级报价；历史记录已有阶梯价但被旧规则拦截的，更新服务后可点击重试，无需为了补建默认 SKU 而重新采集。回归：独立库运行 `npm run test:1688-queue`。
+
 采集器 2.4.1 默认连接生产地址 `https://laiben.tlh666.cn/api/product-collections`，油猴 `@connect` 和浏览器插件后台/Manifest 权限同步更新。已保存的旧 `xt.tlh666.cn` 默认地址会自动迁移，并清除该地址对应的页面登录态，避免把旧凭证带往新服务器；需要在新 CRM 重新点击授权连接。已有本地或自定义 API 地址保留，本地开发可使用 `http://127.0.0.1:3001/api/product-collections`。下载接口禁用缓存；更新浏览器插件时用新版文件替换原插件目录并重新加载扩展，再刷新已打开的 1688/Alibaba 页面（避免同时启用旧、新两个插件）。回归：`npm run test:collector-origin` 和独立测试库的 `npm run test:collector-connect`。
 
 采集器 2.1.2 优先读取 `window.context.result.data.Root.fields.dataJson.tempModel.postCategoryId`，并与 `offerBaseInfo.catId` 核对后作为来源商品的发布子类目 ID；`topCategoryId` 只是顶级类目，不用于自动上品。明确 ID 缺失或冲突时仍会拦截自动发布；其它类目字段和面包屑链接仅作兜底。请在 Tampermonkey 更新本项目的 `scripts/1688-product-collector.user.js` 后重新采集缺类目的商品。若旧任务因类目缺失而被拦截，重新采集补齐 ID 后会自动重新入队（已生成正式产品或发布结果未知的任务不会自动重试）。本地提取回归：`npm run test:1688-collector-category`。
