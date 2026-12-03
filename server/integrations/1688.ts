@@ -17,7 +17,7 @@ export type Grant = {
   refresh_token_timeout?: string; aliId?: string | number; memberId?: string; resource_owner?: string;
 }
 type Connection = {
-  id: string; tenant_id: string; app_key: string; ali_id: string; member_id: string | null;
+  id: string; tenant_id: string; app_key: string; ali_id: string|null; member_id: string | null;
   token_ciphertext: string; authorization_type: 'oauth'|'console_token'; access_expires_at: Date|null; refresh_expires_at: Date | null;
   status: 'connected' | 'reauthorize' | 'disabled';
 }
@@ -228,7 +228,7 @@ export async function connectionToken(id: string, tenantId: string, actorId: str
     const connection = (await client.query<Connection>(`SELECT * FROM ${table} WHERE id=$1 AND tenant_id=$2 FOR UPDATE`, [id, tenantId])).rows[0]
     if (!connection) throw new IntegrationError('NOT_FOUND', '店铺连接不存在。', 404)
     if (connection.app_key !== appCredentials(purpose).appKey) throw new IntegrationError('APP_MISMATCH', '连接属于其他应用，请重新授权。', 409)
-    if (connection.status !== 'connected') throw new IntegrationError('CONNECTION_INACTIVE', '连接已停用或需要重新授权。', 409)
+    if (connection.status !== 'connected') throw new IntegrationError('CONNECTION_INACTIVE', connection.authorization_type==='console_token'?'连接已停用或 Token 需要更新，请在原店铺连接保存新 Token。':'连接已停用或需要重新授权。', 409)
     let grant = await decryptGrant(connection.token_ciphertext)
     if(connection.authorization_type==='console_token'){
       if(force)throw new IntegrationError('CONSOLE_TOKEN_REFRESH','控制台 Token 无需 OAuth 刷新，请在控制台刷新后使用“更新 Token”。',409)
@@ -270,28 +270,37 @@ export async function connectionToken(id: string, tenantId: string, actorId: str
   }
 }
 
+/** Optional connectivity check; saving a console token never calls this function. */
 export async function testMember(id: string, tenantId: string, actorId: string, requestId?: string) {
   const started = Date.now()
-  let tokenVersion:string|undefined
+  let tokenVersion:string|undefined,api='alibaba.account.basic',consoleToken=false
   try {
     const { grant,connection } = await connectionToken(id, tenantId, actorId)
     tokenVersion=connection.token_ciphertext
+    consoleToken=connection.authorization_type==='console_token'
+    api=consoleToken?'alibaba.product.list.get':'alibaba.account.basic'
     const credentials = appCredentials()
-    const path = `param2/1/com.alibaba.account/alibaba.account.basic/${credentials.appKey}`
-    const params = { access_token: grant.access_token, _aop_timestamp: String(Date.now()) }
+    const path = `param2/1/${consoleToken?'com.alibaba.product':'com.alibaba.account'}/${api}/${credentials.appKey}`
+    const params:Record<string,string> = { access_token: grant.access_token, _aop_timestamp: String(Date.now()),...(consoleToken?{pageNo:'1',pageSize:'1'}:{}) }
     const response = await gateway(path, { ...params, _aop_signature: signApi(path, params, credentials.secret) })
-    const result = (response.result || response) as Record<string, unknown>
-    const first = Array.isArray(result.toReturn) ? result.toReturn[0] as Record<string, unknown> : result
-    if (!first || !Object.keys(first).length) throw new IntegrationError('EMPTY_PROFILE', '接口未返回会员资料。')
-    const name = typeof first.companyName === 'string' ? first.companyName : typeof first.sellerName === 'string' ? first.sellerName : null
-    await db.query("UPDATE integration_1688_connections SET display_name=coalesce($3,display_name),member_capability='available',last_tested_at=now(),updated_at=now() WHERE id=$1 AND tenant_id=$2", [id, tenantId, name])
-    await recordOperation(tenantId, id, actorId, 'alibaba.account.basic', started, undefined, requestId)
+    if(consoleToken){
+      const result=(response.result||response) as Record<string,any>
+      if(!Array.isArray(result.pageResult?.resultList))throw new IntegrationError('INVALID_RESPONSE','商品列表接口未返回可识别的数据，请稍后重试。')
+      await db.query('UPDATE integration_1688_connections SET last_tested_at=now(),updated_at=now() WHERE id=$1 AND tenant_id=$2 AND token_ciphertext=$3',[id,tenantId,tokenVersion])
+    }else{
+      const result = (response.result || response) as Record<string, unknown>
+      const first = Array.isArray(result.toReturn) ? result.toReturn[0] as Record<string, unknown> : result
+      if (!first || !Object.keys(first).length) throw new IntegrationError('EMPTY_PROFILE', '接口未返回会员资料。')
+      const name = typeof first.companyName === 'string' ? first.companyName : typeof first.sellerName === 'string' ? first.sellerName : null
+      await db.query("UPDATE integration_1688_connections SET display_name=coalesce($3,display_name),member_capability='available',last_tested_at=now(),updated_at=now() WHERE id=$1 AND tenant_id=$2 AND token_ciphertext=$4", [id, tenantId, name,tokenVersion])
+    }
+    await recordOperation(tenantId, id, actorId, api, started, undefined, requestId)
     return { verified: true }
   } catch (error) {
     await markConsoleTokenRejected(id,tenantId,'product',error,tokenVersion)
-    const permissionDenied = error instanceof IntegrationError && /permission|unauthor|accessdenied|^401$|^403$/i.test(error.code)
-    await db.query("UPDATE integration_1688_connections SET member_capability=CASE WHEN $3 THEN 'unavailable' ELSE member_capability END,last_tested_at=now() WHERE id=$1 AND tenant_id=$2", [id, tenantId, permissionDenied])
-    await recordOperation(tenantId, id, actorId, 'alibaba.account.basic', started, error, requestId)
+    const permissionDenied = !consoleToken&&error instanceof IntegrationError && /permission|unauthor|accessdenied|^401$|^403$/i.test(error.code)
+    await db.query("UPDATE integration_1688_connections SET member_capability=CASE WHEN $3 THEN 'unavailable' ELSE member_capability END,last_tested_at=now() WHERE id=$1 AND tenant_id=$2 AND token_ciphertext=$4", [id, tenantId, permissionDenied,tokenVersion])
+    await recordOperation(tenantId, id, actorId, api, started, error, requestId)
     throw error
   }
 }

@@ -29,55 +29,57 @@ try{
   if(url.pathname.endsWith('/authorizations/token')){
    assert.equal(purpose,'product','performance never posts a console Token')
    assert.equal(req.method(),'POST');assert.ok(!url.search);const data=req.postDataJSON();writes.push({purpose,...data})
-   if(fail){fail=false;return reply({error:'TOKEN_SIGNATURE_INVALID',message:'平台签名校验失败（平台代码：401）',details:{requestId:'fixture-token-diagnostic',stage:'verify',code:'TOKEN_SIGNATURE_INVALID'}},400)}
-   const row={id:data.connectionId??randomUUID(),display_name:`${purpose==='product'?'商品':'绩效'}测试店铺`,member_id:'fixture',ali_id:'123456789',login_id:'fixture',authorization_type:'console_token',status:'connected',account_role:'main',access_expires_at:null,refresh_expires_at:null}
+   if(fail){fail=false;return reply({error:'TOKEN_SAVE_FAILED',message:'Token 保存失败，请稍后重试。',details:{requestId:'fixture-token-diagnostic',stage:'save',code:'TOKEN_SAVE_FAILED'}},400)}
+   const row={id:data.connectionId??randomUUID(),display_name:data.name??`${purpose==='product'?'商品':'绩效'}测试店铺`,member_id:'fixture',ali_id:'123456789',login_id:'fixture',authorization_type:'console_token',status:'connected',account_role:'main',access_expires_at:null,refresh_expires_at:null}
    rows[purpose]=[row];return reply({data:row},201)
   }
   if(url.pathname==='/api/integrations/1688/connections/nope')return reply({data:[]})
   throw new Error(`Unexpected API ${req.method()} ${url.pathname}`)
  })
  await page.goto(base)
- await page.getByRole('button',{name:'商品应用 Token 授权',exact:true}).waitFor()
+ await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).waitFor()
  assert.equal(await page.getByRole('button',{name:'授权商品应用',exact:true}).count(),0)
  assert.equal(await page.getByRole('button',{name:'绩效应用 Token 授权',exact:true}).count(),0)
  assert.equal(await page.getByRole('button',{name:'重新网页授权 绩效测试店铺',exact:true}).count(),1)
  assert.equal(await page.getByRole('button',{name:'授权绩效应用',exact:true}).count(),1)
- await page.getByRole('button',{name:'商品应用 Token 授权',exact:true}).click()
- let dialog=page.getByRole('dialog',{name:'商品应用 Token 授权',exact:true})
+ await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).click()
+ let dialog=page.getByRole('dialog',{name:'商品应用 Token 保存',exact:true})
  const token=dialog.getByLabel('已授权 Token',{exact:true})
  await token.waitFor();assert.equal(await token.getAttribute('type'),'password')
  await token.fill('console-ui-secret-fixture-11111')
+ await dialog.getByLabel('店铺名称（可选）',{exact:true}).fill('商品测试店铺')
+ assert.ok((await dialog.innerText()).includes('系统仅加密保存'))
  for(const width of [320,768,1024,1440]){
   await page.setViewportSize({width,height:1000});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false)
   await page.screenshot({path:`${output}/authorization-${width}.png`})
  }
- await dialog.getByRole('button',{name:'验证并授权',exact:true}).focus();await page.keyboard.press('Tab')
- assert.equal(await dialog.getByRole('button',{name:'关闭 Token 授权',exact:true}).evaluate(e=>e===document.activeElement),true,'keyboard focus remains in the dialog')
- fail=true;await dialog.getByRole('button',{name:'验证并授权',exact:true}).click();await dialog.getByRole('alert').waitFor()
- assert.match(await dialog.getByRole('alert').innerText(),/签名校验失败.*401/);await dialog.getByText(/诊断编号：fixture-token-diagnostic/).waitFor()
+ await dialog.getByRole('button',{name:'保存 Token',exact:true}).focus();await page.keyboard.press('Tab')
+ assert.equal(await dialog.getByRole('button',{name:'关闭 Token 保存',exact:true}).evaluate(e=>e===document.activeElement),true,'keyboard focus remains in the dialog')
+ fail=true;await dialog.getByRole('button',{name:'保存 Token',exact:true}).click();await dialog.getByRole('alert').waitFor()
+ assert.match(await dialog.getByRole('alert').innerText(),/Token 保存失败/);await dialog.getByText(/诊断编号：fixture-token-diagnostic/).waitFor()
  assert.equal(await token.inputValue(),'console-ui-secret-fixture-11111','validation failure retains input only in the form for retry')
  for(const width of [320,1440]){
   await page.setViewportSize({width,height:1000});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false)
   await page.screenshot({path:`${output}/authorization-error-${width}.png`})
  }
 
- await dialog.getByRole('button',{name:'验证并授权',exact:true}).click();await dialog.waitFor({state:'hidden'})
+ await dialog.getByRole('button',{name:'保存 Token',exact:true}).click();await dialog.waitFor({state:'hidden'})
  await page.getByText('商品测试店铺',{exact:true}).waitFor()
  assert.ok(!(await page.locator('body').innerText()).includes('console-ui-secret-fixture-11111'))
  await page.getByRole('button',{name:'更新 商品测试店铺 Token',exact:true}).click()
  dialog=page.getByRole('dialog',{name:'商品应用 Token 更新',exact:true})
  assert.equal(await dialog.getByLabel('已授权 Token',{exact:true}).inputValue(),'','stored token is never returned or prefilled')
  await dialog.getByLabel('已授权 Token',{exact:true}).fill('console-ui-replacement-fixture')
- await dialog.getByRole('button',{name:'验证并更新',exact:true}).click();await dialog.waitFor({state:'hidden'})
+ await dialog.getByRole('button',{name:'更新 Token',exact:true}).click();await dialog.waitFor({state:'hidden'})
  assert.equal(writes.at(-1).connectionId,rows.product[0].id)
  assert.equal(await page.getByRole('button',{name:/^刷新 .* 令牌$/}).count(),0,'product connections only offer Token updates')
  // A historical product OAuth row offers conversion through the same Token form.
  rows.product[0].authorization_type='oauth';await page.reload();await page.getByText('商品测试店铺',{exact:true}).waitFor()
  assert.equal(await page.getByRole('button',{name:'更新 商品测试店铺 Token',exact:true}).count(),1)
  assert.equal(await page.getByRole('button',{name:/^刷新 .* 令牌$/}).count(),0)
- await page.getByRole('button',{name:'商品应用 Token 授权',exact:true}).click()
+ await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).click()
  await page.keyboard.press('Escape');await page.getByRole('dialog').waitFor({state:'hidden'})
- await page.getByRole('button',{name:'商品应用 Token 授权',exact:true}).click()
+ await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).click()
  assert.equal(await page.getByRole('dialog').getByLabel('已授权 Token',{exact:true}).inputValue(),'');await page.keyboard.press('Escape')
  // The performance browser trip only completes against its own app, then preserves the connection ID.
  const perfId=rows.performance[0].id
@@ -101,7 +103,7 @@ try{
  await page.goto(`${base}?readonly`);await page.getByText('商品测试店铺',{exact:true}).waitFor()
  assert.equal(await page.getByRole('button',{name:/Token (授权|更新)|^更新 .* Token$/}).count(),0)
  configured=false;await page.goto(base);await page.getByText('商品测试店铺',{exact:true}).waitFor()
- assert.equal(await page.getByRole('button',{name:'商品应用 Token 授权',exact:true}).isDisabled(),true)
+ assert.equal(await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).isDisabled(),true)
  assert.deepEqual(errors,[])
  console.log(JSON.stringify({productTokenOnly:'ok',performanceWebOnly:'ok',legacyConversion:'ok',callbackIsolation:'ok',purposeIsolation:'ok',updateConnection:'ok',maskedToken:'ok',noPrefill:'ok',retryError:'ok',keyboard:'ok',noBrowserPersistence:'ok',readonly:'ok',missingConfig:'ok',responsive:'320/768/1024/1440',screenshots:output,livePlatformCalls:0}))
 }finally{await browser?.close();await Promise.all(paths.map(path=>rm(path,{force:true})))}
