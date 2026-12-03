@@ -91,8 +91,9 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
 }
 
 /** Downloads an authenticated file (e.g. CSV export) without exposing the token in a URL. */
-export async function download(path: string, fallbackName: string) {
-  const response = await fetch(`${API_BASE}${path}`, { headers: sessionHeaders() })
+export async function download(path: string, fallbackName: string, options: RequestInit = {}) {
+  const response = await fetch(`${API_BASE}${path}`, { ...options, headers: { ...(options.body != null ? { 'Content-Type': 'application/json' } : {}), ...sessionHeaders(), ...options.headers } })
+  if (response.status === 401) { clearToken(); window.dispatchEvent(new Event('crm:unauthorized')) }
   if (!response.ok) {
     const body = await response.json().catch(() => ({})) as { message?: string }
     throw new ApiError(response.status, body.message ?? '导出失败，请稍后重试。')

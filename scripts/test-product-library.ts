@@ -48,6 +48,9 @@ try{
   assert.equal((await db.query('SELECT count(*)::int AS n FROM integration_1688_listings WHERE tenant_id=$1',[t])).rows[0].n,0)
   let page=await list()
   assert.equal(page.total,1)
+  assert.deepEqual(page.categories,[{name:'汽车用品',count:1}])
+  assert.equal((await list('?category='+encodeURIComponent('汽车用品'))).total,1)
+  assert.equal((await list('?category='+encodeURIComponent('不存在的类目'))).total,0)
   assert.deepEqual(page.data[0].summary.profit,{min:20,max:35})
   assert.deepEqual(page.data[0].summary.cost,{min:40,max:70})
   assert.equal((await list('?search=100%25')).total,1,'literal percent in search')
@@ -92,14 +95,33 @@ try{
 
   // Unprofiled platform offers and local products share one list; creating a local profile never duplicates an item.
   const shop=await saveConnection(t,actor,{aliId:`library-${randomUUID()}`,access_token:'fixture',expires_in:36000})
-  const listing=(await db.query(`INSERT INTO integration_1688_listings(tenant_id,connection_id,offer_id,title,status,snapshot)VALUES($1,$2,'750001','平台现货','published',$3)RETURNING id`,[t,shop.id,JSON.stringify({productCargoNumber:'PL-1',image:{images:['https://cbu01.alicdn.com/img/ibank/platform.jpg']},skuInfos:[{specId:'red',price:45,amountOnSale:5,skuImageUrl:'https://cbu01.alicdn.com/img/ibank/red.jpg',attributes:[{attributeDisplayName:'颜色',attributeValue:'红色'}]}]})])).rows[0].id
+  const listing=(await db.query(`INSERT INTO integration_1688_listings(tenant_id,connection_id,offer_id,title,status,snapshot)VALUES($1,$2,'750001','平台现货','published',$3)RETURNING id`,[t,shop.id,JSON.stringify({categoryName:'  车用吸尘器  ',productCargoNumber:'PL-1',image:{images:['https://cbu01.alicdn.com/img/ibank/platform.jpg']},skuInfos:[{specId:'red',price:45,amountOnSale:5,skuImageUrl:'https://cbu01.alicdn.com/img/ibank/red.jpg',attributes:[{attributeDisplayName:'颜色',attributeValue:'红色'}]}]})])).rows[0].id
   page=await list('?origin=platform');assert.equal(page.total,1);assert.equal(page.data[0].kind,'listing')
+  assert.deepEqual(page.categories,[{name:'车用吸尘器',count:1}],'platform categories appear without a manual group')
+  assert.equal(page.data[0].category,'车用吸尘器')
+  const byCategory=await list('?category='+encodeURIComponent('车用吸尘器'))
+  assert.equal(byCategory.total,1);assert.equal(byCategory.data[0].kind,'listing')
+  assert.equal(byCategory.facets.stock,1);assert.equal(byCategory.facets.oem,0)
+  assert.equal(byCategory.categories.length,2,'other category choices remain reachable')
+  assert.equal((await list('?type=oem')).categories.some((c:any)=>c.name==='车用吸尘器'),false)
+  assert.equal((await list('?category='+encodeURIComponent('车用吸尘器')+'&group='+encodeURIComponent('车载电器'))).total,0,'category and custom group are separate fields')
+  assert.equal((await list('?category='+encodeURIComponent("车用吸尘器' OR true --"))).total,0)
+  assert.deepEqual((await list('',auth(['product:read'],tenants[1]))).categories,[],'category facets remain tenant scoped')
+  await db.query(`INSERT INTO integration_1688_listings(tenant_id,connection_id,offer_id,title,status,snapshot)VALUES($1,$2,'750002','已删除商品','deleted',$3)`,[t,shop.id,JSON.stringify({categoryName:'已删除类目'})])
+  assert.equal((await list()).categories.some((c:any)=>c.name==='已删除类目'),false)
   const beforeTotal=(await list()).total
   const profile=await call('POST',`/api/products/catalog/listings/${listing}/profile`,{})
   assert.equal(profile.statusCode,201,profile.body)
   const profileId=profile.json().data.productId
   page=await list('?origin=platform');assert.equal(page.total,1);assert.equal(page.data[0].kind,'product');assert.equal(page.data[0].id,profileId)
   assert.equal((await list()).total,beforeTotal)
+  assert.equal((await list('?category='+encodeURIComponent('车用吸尘器'))).total,1,'profiling does not duplicate category counts')
+  await db.query('UPDATE products SET category=NULL WHERE id=$1',[profileId])
+  assert.equal((await list('?category='+encodeURIComponent('车用吸尘器'))).data[0].id,profileId,'linked products without a local category inherit the live platform category')
+  await db.query("UPDATE products SET category='手动产品类目' WHERE id=$1",[profileId])
+  assert.equal((await list('?category='+encodeURIComponent('手动产品类目'))).total,1)
+  assert.equal((await list('?category='+encodeURIComponent('车用吸尘器'))).total,0,'a manually maintained local category takes priority')
+  await db.query('UPDATE products SET category=NULL WHERE id=$1',[profileId])
   const profileData=(await call('GET',`/api/products/library/products/${profileId}`)).json().data
   assert.equal(profileData.variants[0].image_ref,'https://cbu01.alicdn.com/img/ibank/red.jpg')
   const removeBound={...input,sku:profileData.sku,name:'删除关联规格',revision:profileData.catalog_revision,images:[],variants:[],attributes:[],measurement:undefined}
@@ -112,7 +134,7 @@ try{
   assert.equal(financials({salePrice:0,costPrice:2,taxFee:0,otherFee:0}).margin,null)
   assert.equal(financials({salePrice:1,costPrice:2,taxFee:0,otherFee:0}).profit,-1)
   assert.equal(networkCalls,0)
-  console.log(JSON.stringify({localSave:'ok',photos:'ok',skuPricing:'ok',taxProfit:'ok',missingCosts:'ok',classification:'ok',unifiedCatalog:'ok',profileDedup:'ok',skuIdentity:'ok',boundSkuProtection:'ok',atomicSave:'ok',concurrency:'ok',permissions:'ok',isolation:'ok',livePlatformCalls:0}))
+  console.log(JSON.stringify({localSave:'ok',photos:'ok',skuPricing:'ok',taxProfit:'ok',missingCosts:'ok',classification:'ok',categoryFilter:'ok',platformCategoryFallback:'ok',unifiedCatalog:'ok',profileDedup:'ok',skuIdentity:'ok',boundSkuProtection:'ok',atomicSave:'ok',concurrency:'ok',permissions:'ok',isolation:'ok',livePlatformCalls:0}))
 }finally{
   globalThis.fetch=originalFetch;OSS.prototype.put=originalPut
   for(const t of tenants){await db.query('DELETE FROM audit_logs WHERE tenant_id=$1',[t]);await db.query('DELETE FROM tenants WHERE id=$1',[t])}

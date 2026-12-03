@@ -66,7 +66,8 @@
     "preview": "vite preview",
     "test:1688-listing-sync": "tsx scripts/test-1688-listing-sync.ts",
     "test:connection-delete": "tsx scripts/test-connection-delete.ts",
-    "test:console-token-workspace": "tsx scripts/test-console-token-workspace.ts"
+    "test:console-token-workspace": "tsx scripts/test-console-token-workspace.ts",
+    "test:catalog-quotations": "tsx scripts/test-catalog-quotations.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.3.0",
@@ -77,10 +78,12 @@
     "ali-oss": "^6.23.0",
     "bcryptjs": "^3.0.3",
     "dotenv": "^17.4.2",
+    "exceljs": "4.4.0",
     "fastify": "^5.11.2",
     "htmlparser2": "^12.0.0",
     "json-bigint": "^1.0.0",
     "lucide-react": "latest",
+    "pdfkit": "0.21.0",
     "pg": "^8.22.0",
     "react": "latest",
     "react-dom": "latest",
@@ -90,9 +93,15 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@types/pdfkit": "0.17.3",
     "@types/pg": "^8.20.4",
     "@types/react": "latest",
     "@types/react-dom": "latest",
     "tsx": "^4.23.5"
+  },
+  "overrides": {
+    "exceljs": {
+      "uuid": "11.1.1"
+    }
   }
 }

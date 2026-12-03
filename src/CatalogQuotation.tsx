@@ -1,0 +1,41 @@
+import { useEffect, useState } from 'react'
+import { Download, Plus, Trash2, X } from 'lucide-react'
+import type { SessionUser } from './api'
+import { emptyQuoteHeader, quoteInputSchema, quotationAmounts, type QuoteHeader, type QuoteInput, type QuoteSelection, type QuoteSource, type QuoteTemplate } from '../shared/catalog-quotation'
+import { getQuoteSources, getQuoteTemplates, exportQuotation } from './catalogQuotationApi'
+import { useLibraryDialog } from './ProductLibraryEditor'
+import QuotationHeaderFields from './QuotationHeaderFields'
+import './catalogQuotation.css'
+type Row={key:string;source:QuoteSource;variantKey:string|null;quantity:string;unitPrice:string}
+const day=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())
+const initialRow=(source:QuoteSource):Row=>({key:crypto.randomUUID(),source,variantKey:source.variants.length===1?source.variants[0].key:null,quantity:Number(source.minQuantity)>0&&Number(source.minQuantity)<=1e6?source.minQuantity:'1',unitPrice:source.variants.length===1?source.variants[0].price??'':source.variants.length?'':source.price??''})
+export default function CatalogQuotation({selections,user,close}:{selections:QuoteSelection[];user:SessionUser;close:()=>void}){
+  const ref=useLibraryDialog(),[rows,setRows]=useState<Row[]>([]),[templates,setTemplates]=useState<QuoteTemplate[]>([]),[header,setHeader]=useState<QuoteHeader>(emptyQuoteHeader),[loading,setLoading]=useState(true),[busy,setBusy]=useState(''),[error,setError]=useState(''),[notice,setNotice]=useState(''),[attempt,setAttempt]=useState(0)
+  const [meta,setMeta]=useState({number:`QT-${day().replaceAll('-','')}-${crypto.randomUUID().slice(0,6).toUpperCase()}`,date:day(),validUntil:'',customer:'',customerContact:'',paymentTerms:'',deliveryTerms:'',notes:''})
+  useEffect(()=>{let alive=true;setLoading(true);setError('');void Promise.all([getQuoteSources(selections),getQuoteTemplates()]).then(([s,t])=>{if(!alive)return;setRows(s.data.map(initialRow));setTemplates(t.data);setHeader(t.data.find(t=>t.is_default)?.header??emptyQuoteHeader)}).catch(e=>{if(alive)setError(e instanceof Error?e.message:'报价资料加载失败。')}).finally(()=>{if(alive)setLoading(false)});return()=>{alive=false}},[selections,attempt])
+  useEffect(()=>{const escape=(e:KeyboardEvent)=>{if(e.key==='Escape'&&!busy){e.preventDefault();close()}};document.addEventListener('keydown',escape);return()=>document.removeEventListener('keydown',escape)},[busy,close])
+  const currencies=[...new Set(rows.map(r=>r.source.currency))],mixed=currencies.length>1
+  const lineInput=rows.map(r=>({kind:r.source.kind,id:r.source.id,version:r.source.version,variantKey:r.variantKey,quantity:r.quantity,unitPrice:r.unitPrice}))
+  let total='—',amounts:string[]=[]
+  const parsed=quoteInputSchema.safeParse({...meta,header,lines:lineInput})
+  const calculation=quoteInputSchema.safeParse({...meta,header:{...header,companyName:header.companyName||'预览'},lines:lineInput})
+  if(calculation.success){try{const computed=quotationAmounts(calculation.data.lines);total=computed.total;amounts=computed.amounts}catch{/* The submit handler provides the validation message. */}}
+  const update=(key:string,patch:Partial<Row>)=>setRows(rows=>rows.map(r=>r.key===key?{...r,...patch}:r))
+  async function download(format:'pdf'|'xlsx'){
+    setError('');setNotice('');if(rows.some(r=>r.source.variants.length&&r.variantKey===null)){setError('请选择每个产品的 SKU 规格。');return}if(!parsed.success){const issue=parsed.error.issues[0];setError(issue?.code==='custom'?issue.message:`请检查报价内容${issue?.path.length?`（${issue.path.join('.')}）`:''}，公司名称、数量、单价和 SKU 均需填写。`);return}
+    if(mixed){setError('不同币种请分开导出报价单。');return}
+
+    setBusy(format);try{await exportQuotation(parsed.data as QuoteInput,format);setNotice(`${format==='pdf'?'PDF':'Excel'} 报价单已导出。`)}catch(e){setError(e instanceof Error?e.message:'导出失败。')}finally{setBusy('')}
+  }
+  return <div className="pl-layer"><button className="pl-scrim" aria-label="关闭报价单" disabled={Boolean(busy)} onClick={close}/><section ref={ref} className="pl-dialog cq-dialog" role="dialog" aria-modal="true" aria-labelledby="cq-title">
+    <header><div><h2 id="cq-title">导出报价单</h2><p>产品目录 → 客户报价</p></div><button className="pl-icon" aria-label="关闭报价单" disabled={Boolean(busy)} onClick={close}><X size={20}/></button></header>
+    <div className="cq-body">{loading?<p role="status">正在准备产品与抬头模板…</p>:!rows.length&&error?<div role="alert"><p>{error}</p><button className="pl-secondary" onClick={()=>setAttempt(n=>n+1)}>重新加载</button></div>:<fieldset disabled={Boolean(busy)}>
+      <QuotationHeaderFields header={header} setHeader={setHeader} templates={templates} setTemplates={setTemplates} editable={(user.permissions??[]).some(p=>['*','product:*','product:update'].includes(p))} report={setNotice}/>
+      <section className="cq-section"><h3>报价信息</h3><div className="cq-fields">{([['number','报价编号','text',80],['date','报价日期','date',10],['validUntil','有效期至','date',10],['customer','客户名称','text',200],['customerContact','客户联系方式','text',200]] as const).map(([key,label,type,max])=><label key={key}><span>{label}{['number','date'].includes(key)?' *':''}</span><input type={type} value={meta[key]} maxLength={max} onChange={e=>setMeta({...meta,[key]:e.target.value})}/></label>)}</div></section>
+      <section className="cq-section"><div className="cq-section-heading"><h3>报价明细 <small>{rows.length} 行 · {currencies.join(' / ')}</small></h3><span>仅修改本次报价</span></div><p className="pl-help">多规格产品请先选择 SKU；缺少售价时请手动填写。需要多个规格可添加一行。单价由你确认，支持 4 位小数。</p>{mixed&&<p role="alert" className="pl-error">不同币种请分开导出报价单。</p>}
+        <div className="cq-lines">{rows.map((r,i)=><div className="cq-line" key={r.key}><div className="cq-line-title"><strong>{r.source.name}</strong><small>{r.source.sku}</small></div><label><span>SKU / 规格</span><select aria-label={`第 ${i+1} 行 SKU`} value={r.variantKey??''} disabled={!r.source.variants.length} onChange={e=>{const v=r.source.variants.find(v=>v.key===e.target.value);update(r.key,{variantKey:v?.key??null,unitPrice:v?.price??''})}}>{r.source.variants.length?<><option value="">请选择 SKU</option>{r.source.variants.map(v=><option key={v.key} value={v.key}>{v.label}</option>)}</>:<option value="">标准款</option>}</select></label><label><span>数量（{r.source.unit}）</span><input aria-label={`第 ${i+1} 行数量`} inputMode="decimal" value={r.quantity} onChange={e=>update(r.key,{quantity:e.target.value})}/></label><label><span>单价（{r.source.currency}）</span><input aria-label={`第 ${i+1} 行单价`} inputMode="decimal" placeholder="请填写" value={r.unitPrice} onChange={e=>update(r.key,{unitPrice:e.target.value})}/></label><div className="cq-line-amount"><small>金额</small><strong>{amounts[i]??'—'}</strong></div><div className="cq-actions"><button type="button" className="pl-icon" aria-label={`第 ${i+1} 行添加规格`} disabled={rows.length>=200} onClick={()=>setRows([...rows,initialRow(r.source)])}><Plus size={16}/></button><button type="button" className="pl-icon" aria-label={`移除第 ${i+1} 行`} disabled={rows.length===1} onClick={()=>setRows(rows.filter(v=>v.key!==r.key))}><Trash2 size={16}/></button></div></div>)}</div><div className="cq-total">合计 <strong>{mixed?'请分币种报价':`${currencies[0]??''} ${total}`}</strong></div>
+      </section><section className="cq-section"><h3>交易说明</h3><div className="cq-fields">{([['paymentTerms','付款条件',500],['deliveryTerms','交付条件',500],['notes','备注（可填写含税、运费说明）',3000]] as const).map(([key,label,max])=><label key={key}><span>{label}</span><textarea rows={3} maxLength={max} value={meta[key]} onChange={e=>setMeta({...meta,[key]:e.target.value})}/></label>)}</div></section>
+    </fieldset>}{!loading&&rows.length>0&&error&&<p className="pl-error" role="alert">{error}</p>}{notice&&<p className="cq-notice" role="status">{notice}</p>}</div>
+    <footer><span>对客报价 · 不包含内部成本与利润</span><button className="pl-secondary" disabled={loading||Boolean(busy)||!rows.length||mixed} onClick={()=>void download('xlsx')}><Download size={16}/>{busy==='xlsx'?'正在导出…':'导出 Excel'}</button><button className="pl-primary" disabled={loading||Boolean(busy)||!rows.length||mixed} onClick={()=>void download('pdf')}><Download size={16}/>{busy==='pdf'?'正在导出…':'导出 PDF'}</button></footer>
+  </section></div>
+}

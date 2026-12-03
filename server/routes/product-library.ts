@@ -92,15 +92,15 @@ export async function productLibraryRoutes(app:FastifyInstance){
     return reply.code(status).send({error:status<500?e.code??'VALIDATION_ERROR':'INTERNAL_SERVER_ERROR',message:status<500||e instanceof IntegrationError?e.message:'产品操作失败，请稍后重试。'})
   })
   app.get('/library',{preHandler:read},async r=>{
-    const q=z.object({search:z.string().trim().max(100).optional(),type:z.enum(['stock','oem','odm','reference','other']).optional(),group:z.string().max(120).optional(),origin:z.enum(['all','local','platform']).default('all'),sort:z.enum(['recent','price_asc','price_desc','name']).default('recent'),page:z.coerce.number().int().min(1).max(10000).default(1),pageSize:z.coerce.number().int().min(1).max(60).default(24)}).parse(r.query)
+    const q=z.object({search:z.string().trim().max(100).optional(),type:z.enum(['stock','oem','odm','reference','other']).optional(),group:z.string().max(120).optional(),category:z.string().trim().min(1).max(200).optional(),origin:z.enum(['all','local','platform']).default('all'),sort:z.enum(['recent','price_asc','price_desc','name']).default('recent'),page:z.coerce.number().int().min(1).max(10000).default(1),pageSize:z.coerce.number().int().min(1).max(60).default(24)}).parse(r.query)
     const t=tenant(r),params:unknown[]=[t],where=['true']
     const base=`WITH library AS (
-      SELECT p.id,'product'::text AS kind,p.name,p.sku,p.catalog_type,p.catalog_group,p.category,p.supplier_name,p.base_currency AS currency,p.status,p.images,p.base_price,p.cost_price,p.tax_fee,p.other_fee,p.updated_at,
+      SELECT p.id,'product'::text AS kind,p.name,p.sku,p.catalog_type,p.catalog_group,coalesce(NULLIF(btrim(p.category),''),(SELECT NULLIF(btrim(l.snapshot->>'categoryName'),'') FROM integration_1688_listings l WHERE l.tenant_id=$1 AND l.product_id=p.id AND ${live} AND NULLIF(btrim(l.snapshot->>'categoryName'),'') IS NOT NULL ORDER BY l.synced_at DESC NULLS LAST,l.id LIMIT 1)) AS category,p.supplier_name,p.base_currency AS currency,p.status,p.images,p.base_price,p.cost_price,p.tax_fee,p.other_fee,p.updated_at,
         coalesce((SELECT jsonb_agg(jsonb_build_object('id',l.id,'offer_id',l.offer_id,'shop',c.display_name,'status',l.status)) FROM integration_1688_listings l JOIN integration_1688_connections c ON c.id=l.connection_id WHERE l.product_id=p.id AND l.tenant_id=$1 AND ${live}),'[]') AS listings,
         coalesce((SELECT jsonb_agg(jsonb_build_object('unit_price',v.unit_price,'cost_price',v.cost_price,'tax_fee',v.tax_fee,'other_fee',v.other_fee)) FROM product_variants v WHERE v.product_id=p.id AND v.tenant_id=$1),'[]') AS skus
       FROM products p WHERE p.tenant_id=$1 AND p.deleted_at IS NULL
       UNION ALL
-      SELECT l.id,'listing',coalesce(l.title,l.offer_id),coalesce(l.snapshot->>'productCargoNumber',l.offer_id),'stock',NULL,l.snapshot->>'categoryName',NULL,'CNY',l.status,
+      SELECT l.id,'listing',coalesce(l.title,l.offer_id),coalesce(l.snapshot->>'productCargoNumber',l.offer_id),'stock',NULL,NULLIF(btrim(l.snapshot->>'categoryName'),''),NULL,'CNY',l.status,
         CASE WHEN jsonb_typeof(l.snapshot->'image'->'images')='array' AND jsonb_array_length(l.snapshot->'image'->'images')>0 THEN l.snapshot->'image'->'images' ELSE CASE WHEN l.image_url IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(l.image_url) END END,
         ${priceSql('min')},NULL,NULL,NULL,l.synced_at,
         jsonb_build_array(jsonb_build_object('id',l.id,'offer_id',l.offer_id,'shop',c.display_name,'status',l.status)),
@@ -110,6 +110,11 @@ export async function productLibraryRoutes(app:FastifyInstance){
     if(q.search){params.push(`%${q.search.replace(/[\\%_]/g,m=>`\\${m}`)}%`);where.push(`(name ILIKE $${params.length} OR sku ILIKE $${params.length} OR supplier_name ILIKE $${params.length})`)}
     if(q.group){params.push(q.group);where.push(`catalog_group=$${params.length}`)}
     if(q.origin!=='all')where.push(q.origin==='local'?"jsonb_array_length(listings)=0":"jsonb_array_length(listings)>0")
+    // Keep all category choices reachable while the category itself is selected.
+    const categoryParams=[...params],categoryWhere=[...where,'category IS NOT NULL']
+    if(q.type){categoryParams.push(q.type);categoryWhere.push(`catalog_type=$${categoryParams.length}`)}
+    const categories=(await db.query(`${base} SELECT category AS name,count(*)::int AS count FROM library WHERE ${categoryWhere.join(' AND ')} GROUP BY category ORDER BY count(*) DESC,category`,categoryParams)).rows
+    if(q.category){params.push(q.category);where.push(`category=$${params.length}`)}
     const facets=(await db.query(`${base} SELECT catalog_type,count(*)::int AS count FROM library WHERE ${where.join(' AND ')} GROUP BY catalog_type`,params)).rows
     const groups=(await db.query(`${base} SELECT DISTINCT catalog_group FROM library WHERE catalog_group IS NOT NULL ORDER BY catalog_group` ,[t])).rows.map(row=>row.catalog_group)
     if(q.type){params.push(q.type);where.push(`catalog_type=$${params.length}`)}
@@ -117,7 +122,7 @@ export async function productLibraryRoutes(app:FastifyInstance){
     const order={recent:'updated_at DESC,id',name:'name,id',price_asc:'base_price ASC NULLS LAST,id',price_desc:'base_price DESC NULLS LAST,id'}[q.sort]
     const rows=(await db.query(`${base} SELECT * FROM library WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT $${params.length+1} OFFSET $${params.length+2}`,[...params,q.pageSize,(q.page-1)*q.pageSize])).rows
     const map=await imageMap(rows.flatMap(row=>row.images??[]),t)
-    return {data:rows.map(row=>{const {skus,images,...rest}=row;const moneyRows=skus.length?skus.map((v:Json)=>variantFinancials(v,row)):[productFinancials(row)];return {...rest,image_url:images?.[0]?displayImage(images[0],map):null,sku_count:skus.length,summary:financialSummary(moneyRows)}}),total,page:q.page,pageSize:q.pageSize,groups,facets:Object.fromEntries(Object.keys(catalogTypes).map(type=>[type,facets.find(row=>row.catalog_type===type)?.count??0]))}
+    return {data:rows.map(row=>{const {skus,images,...rest}=row;const moneyRows=skus.length?skus.map((v:Json)=>variantFinancials(v,row)):[productFinancials(row)];return {...rest,image_url:images?.[0]?displayImage(images[0],map):null,sku_count:skus.length,summary:financialSummary(moneyRows)}}),total,page:q.page,pageSize:q.pageSize,groups,categories,facets:Object.fromEntries(Object.keys(catalogTypes).map(type=>[type,facets.find(row=>row.catalog_type===type)?.count??0]))}
   })
   app.get('/library/products/:id',{preHandler:read},async r=>({data:await detail(ids.parse(r.params).id,tenant(r))}))
   app.post('/library',{preHandler:requirePermission('product:create')},async(r,reply)=>reply.code(201).send({data:await save(r)}))

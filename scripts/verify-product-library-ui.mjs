@@ -17,13 +17,13 @@ try{
   const docs=new Map(),records=[]
   for(const [i,type] of ['stock','oem','odm','reference'].entries()){
     const id=randomUUID(),finance=f(128+i*20,i===3?null:68+i*10,6,4)
-    const p={id,sku:`PRD-0${i+1}`,name:['便携数显车载充气泵 · 标准款','无线泡沫喷壶 · OEM 配色方案','智能空气循环扇 · ODM 设计方案','便携清洁电器 · 同行同类产品'][i],category:'小家电',description:'产品资料示例，支持独立保存图片、规格及单件核算信息。',catalog_type:type,catalog_group:['车载电器','清洁电器','定制方案','清洁电器'][i],supplier_name:i===3?'同行电器':'本公司',reference_url:null,status:'active',base_currency:'CNY',catalog_revision:1,base_price:finance.sale,cost_price:finance.cost,tax_fee:6,other_fee:4,image_refs:[`https://fixture.invalid/product-${i}.png`],detail_image_refs:[],images:[`https://fixture.invalid/product-${i}.png`],detail_images:[],variants:[],attributes:[{label:'材质',value:'ABS',group_name:'产品特性',confirmed_at:new Date().toISOString()}],measurement:{revision:1,package_weight_g:500,carton_quantity:12},listings:i===0?[{id:randomUUID(),offer_id:'710001',shop:'本公司旗舰店',status:'published'}]:[],financials:finance,prices:[]}
+    const p={id,sku:`PRD-0${i+1}`,name:['便携数显车载充气泵 · 标准款','无线泡沫喷壶 · OEM 配色方案','智能空气循环扇 · ODM 设计方案','便携清洁电器 · 同行同类产品'][i],category:i%2===0?'车载电器':'清洁小家电',description:'产品资料示例，支持独立保存图片、规格及单件核算信息。',catalog_type:type,catalog_group:['车载电器','清洁电器','定制方案','清洁电器'][i],supplier_name:i===3?'同行电器':'本公司',reference_url:null,status:'active',base_currency:'CNY',catalog_revision:1,base_price:finance.sale,cost_price:finance.cost,tax_fee:6,other_fee:4,image_refs:[`https://fixture.invalid/product-${i}.png`],detail_image_refs:[],images:[`https://fixture.invalid/product-${i}.png`],detail_images:[],variants:[],attributes:[{label:'材质',value:'ABS',group_name:'产品特性',confirmed_at:new Date().toISOString()}],measurement:{revision:1,package_weight_g:500,carton_quantity:12},listings:i===0?[{id:randomUUID(),offer_id:'710001',shop:'本公司旗舰店',status:'published'}]:[],financials:finance,prices:[]}
     docs.set(id,p);records.push(p)
   }
   const item=p=>({id:p.id,kind:'product',name:p.name,sku:p.sku,catalog_type:p.catalog_type,catalog_group:p.catalog_group,category:p.category,supplier_name:p.supplier_name,currency:p.base_currency,status:p.status,image_url:p.images[0]??null,listings:p.listings,sku_count:p.variants.length,updated_at:new Date().toISOString(),summary:{sale:range(p.financials.sale),cost:range(p.financials.cost),tax:range(p.financials.tax),profit:range(p.financials.profit),margin:range(p.financials.margin),incomplete:p.financials.profit==null?1:0,total:1}})
   browser=await chromium.launch({headless:true,channel:'chrome'})
   const page=await browser.newPage({viewport:{width:1440,height:1100}}),errors=[],saves=[],uploads=[]
-  let failRead=false,failSave=false,platformCalls=0
+  let failRead=false,failSave=false,platformCalls=0,hideGroups=false
   page.on('pageerror',e=>errors.push(e.message))
   await page.route('https://fixture.invalid/**',route=>{
     const n=Number(/product-(\d)/.exec(route.request().url())?.[1]??0),colors=['#27465f','#557373','#575d73','#78716a']
@@ -36,9 +36,12 @@ try{
     if(path==='/api/products/library'&&req.method()==='GET'){
       if(failRead){failRead=false;return reply({message:'测试目录读取失败'},503)}
       let rows=records.filter(p=>(!url.searchParams.get('search')||`${p.name}${p.sku}${p.supplier_name}`.includes(url.searchParams.get('search')))&&(!url.searchParams.get('group')||p.catalog_group===url.searchParams.get('group')))
+      const choices=rows.filter(p=>!url.searchParams.get('type')||p.catalog_type===url.searchParams.get('type'))
+      const categories=[...new Set(choices.map(p=>p.category).filter(Boolean))].map(name=>({name,count:choices.filter(p=>p.category===name).length}))
+      if(url.searchParams.get('category'))rows=rows.filter(p=>p.category===url.searchParams.get('category'))
       const facets=Object.fromEntries(['stock','oem','odm','reference','other'].map(t=>[t,rows.filter(p=>p.catalog_type===t).length]))
       if(url.searchParams.get('type'))rows=rows.filter(p=>p.catalog_type===url.searchParams.get('type'))
-      return reply({data:rows.map(item),total:rows.length,page:1,pageSize:24,groups:[...new Set(records.map(p=>p.catalog_group))],facets})
+      return reply({data:rows.map(item),total:rows.length,page:1,pageSize:24,groups:hideGroups?[]:[...new Set(records.map(p=>p.catalog_group))],categories,facets})
     }
     if(path==='/api/products/library/images'){
       assert.equal(req.method(),'POST');assert.ok(req.postDataJSON().content)
@@ -63,6 +66,17 @@ try{
     await page.setViewportSize({width,height:1100});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false,`no overflow at ${width}`)
     await page.screenshot({path:`${output}/catalog-${width}.png`,fullPage:true})
   }
+  const classification=page.getByLabel('筛选产品分类')
+  assert.equal(await classification.locator('optgroup[label="产品类目"] option').count(),2)
+  await classification.selectOption('category:车载电器');await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===2)
+  assert.equal(await classification.locator('option[value="category:清洁小家电"]').count(),1,'other category remains reachable')
+  await classification.selectOption('group:车载电器');await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===1)
+  assert.equal(await classification.inputValue(),'group:车载电器','same-named group and category remain distinct')
+  await classification.selectOption('category:车载电器');await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===2)
+  await page.getByLabel('搜索产品目录').fill('没有匹配产品');await page.getByRole('heading',{name:'没有符合条件的产品'}).waitFor()
+  assert.equal(await classification.inputValue(),'category:车载电器');assert.equal(await classification.locator('option:checked').innerText(),'车载电器（0）')
+  await page.getByRole('button',{name:'清除筛选',exact:true}).click();await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===4)
+  assert.equal(await classification.inputValue(),'')
   await page.getByRole('button',{name:/^OEM 定制/}).click();await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===1)
   await page.getByRole('button',{name:/^全部产品/}).click();await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===4)
   await page.getByRole('button',{name:'紧凑视图',exact:true}).click();assert.equal(await page.locator('.pl-compact').count(),1)
@@ -121,6 +135,10 @@ try{
   assert.equal(await page.getByRole('button',{name:/^编辑产品 /}).count(),0)
   failRead=true;await page.getByRole('button',{name:'刷新产品目录',exact:true}).click();await page.getByRole('heading',{name:'产品目录加载失败'}).waitFor()
   await page.getByRole('button',{name:'重试',exact:true}).click();await page.locator('.pl-card').first().waitFor()
+  hideGroups=true;await page.goto(base);await page.locator('.pl-card').first().waitFor()
+  assert.equal(await classification.locator('option[value^="group:"]').count(),0)
+  await classification.selectOption('category:车载电器');await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===2)
+  for(const width of [320,768,1024,1440]){await page.setViewportSize({width,height:1100});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);await page.screenshot({path:`${output}/category-filter-${width}.png`})}
   assert.deepEqual(errors,[]);assert.equal(platformCalls,0)
-  console.log(JSON.stringify({catalogLayout:'ok',detail:'ok',typeFilter:'ok',compactView:'ok',localCreate:'ok',skuIdentity:'ok',imageUpload:'ok',profitPreview:'ok',measurement:'ok',saveError:'ok',readError:'ok',readOnly:'ok',responsive:'320/768/1024/1440',livePlatformCalls:0,screenshots:output}))
+  console.log(JSON.stringify({catalogLayout:'ok',detail:'ok',typeFilter:'ok',categoryFilter:'ok',emptyCustomGroups:'ok',compactView:'ok',localCreate:'ok',skuIdentity:'ok',imageUpload:'ok',profitPreview:'ok',measurement:'ok',saveError:'ok',readError:'ok',readOnly:'ok',responsive:'320/768/1024/1440',livePlatformCalls:0,screenshots:output}))
 }finally{await browser?.close();await Promise.all(paths.map(path=>rm(path,{force:true})))}
