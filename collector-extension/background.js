@@ -3,7 +3,7 @@
 const PLACEHOLDER = '__extension__';
 const KEY = 'crmCollectorKey';
 // Hosts the collector may reach through the extension (the same list the userscript declares).
-const ALLOWED = [/(^|\.)1688\.com$/, /(^|\.)alibaba\.com$/, /(^|\.)alicdn\.com$/, /(^|\.)videocdn\.alibaba\.com$/, /^itemcdn\.tmall\.com$/, /^xt\.tlh666\.cn$/, /^127\.0\.0\.1$/, /^localhost$/];
+const ALLOWED = [/(^|\.)1688\.com$/, /(^|\.)alibaba\.com$/, /(^|\.)alicdn\.com$/, /(^|\.)videocdn\.alibaba\.com$/, /^itemcdn\.tmall\.com$/, /^laiben\.tlh666\.cn$/, /^127\.0\.0\.1$/, /^localhost$/];
 const allowed = raw => { try { const u = new URL(raw); return ['https:', 'http:'].includes(u.protocol) && (u.protocol === 'https:' || ['127.0.0.1', 'localhost'].includes(u.hostname)) && ALLOWED.some(r => r.test(u.hostname)) } catch { return false } };
 const collectorPath = raw => /\/api\/product-collections\/(session|import)$/.test(new URL(raw).pathname);
 const base64url = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');

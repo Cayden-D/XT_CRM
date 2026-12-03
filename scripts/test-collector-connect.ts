@@ -53,16 +53,19 @@ try {
   assert.equal(imported.headers['access-control-allow-origin'], 'https://detail.1688.com', 'the actual request is readable too')
 
   // The extension package: manifest, background, bridge, and the userscript behind the shim.
+  const userscript=await app.inject({method:'GET',url:`${base}/collector-script.user.js`})
+  assert.equal(userscript.statusCode,200);assert.equal(userscript.headers['cache-control'],'no-store')
+  assert.match(userscript.body,/globalThis\.__CC_API_BASE__ = "https:\/\/laiben\.tlh666\.cn\/api\/product-collections"/)
   const zip = await app.inject({ method: 'GET', url: `${base}/collector-extension.zip` })
-  assert.equal(zip.statusCode, 200); assert.equal(zip.headers['content-type'], 'application/zip')
+  assert.equal(zip.headers['cache-control'],'no-store');assert.equal(zip.statusCode, 200); assert.equal(zip.headers['content-type'], 'application/zip')
   const dir = mkdtempSync(join(tmpdir(), 'collector-zip-'))
   try {
     writeFileSync(join(dir, 'x.zip'), zip.rawPayload)
     execFileSync('unzip', ['-q', '-o', join(dir, 'x.zip'), '-d', join(dir, 'out')])
     const manifest = JSON.parse(readFileSync(join(dir, 'out', 'manifest.json'), 'utf8'))
-    assert.equal(manifest.manifest_version, 3)
+    assert.equal(manifest.manifest_version, 3);assert.equal(manifest.version,'2.4.1');assert.ok(manifest.host_permissions.includes('https://laiben.tlh666.cn/*'))
     const collector = readFileSync(join(dir, 'out', 'collector.js'), 'utf8')
-    assert.ok(collector.startsWith('// Page world'), 'the shim runs first'); assert.ok(collector.includes('connectByApproval'))
+    assert.ok(collector.startsWith('// Page world'), 'the shim runs first'); assert.ok(collector.includes('connectByApproval'));assert.ok(collector.includes('globalThis.__CC_API_BASE__ = "https://laiben.tlh666.cn/api/product-collections"'))
     for (const file of ['background.js', 'bridge.js', 'collector.js']) execFileSync(process.execPath, ['--check', join(dir, 'out', file)])
   } finally { rmSync(dir, { recursive: true, force: true }) }
   console.log(JSON.stringify({ pendingUntilApproved: 'ok', approvePermission: 'ok', singleUse: 'ok', expiry: 'ok', keyIdentity: 'ok', extensionZip: 'ok' }))

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         销途 CRM · 1688/Alibaba 商品采集器
 // @namespace    https://cc.local
-// @version      2.4.0
+// @version      2.4.1
 // @description  从 1688、Alibaba.com 完整采集商品并直接保存到销途 CRM
 // @author       cc
 // @noframes
@@ -11,7 +11,7 @@
 // @match        https://www.alibaba.com/*
 // @match        https://*.alibaba.com/*
 // @match        https://detail.alibaba.com/*
-// @connect      xt.tlh666.cn
+// @connect      laiben.tlh666.cn
 // @connect      127.0.0.1
 // @connect      localhost
 // @connect      s.alicdn.com
@@ -36,7 +36,7 @@
 (function () {
     'use strict';
 
-    globalThis.__CC_API_BASE__ = "https://xt.tlh666.cn/api/product-collections";
+    globalThis.__CC_API_BASE__ = "https://laiben.tlh666.cn/api/product-collections";
 
     /**
      * Helper: get text content from a DOM element via selector
@@ -2932,8 +2932,10 @@
     };
 
     const DEFAULT_API_BASE = (globalThis.__CC_API_BASE__ ||
-        "https://xt.tlh666.cn/api/product-collections").replace(/\/$/, "");
+        "https://laiben.tlh666.cn/api/product-collections").replace(/\/$/, "");
     const API_BASE_STORAGE_KEY = "cc_api_base";
+    const CRM_ORIGIN_STORAGE_KEY = "cc_crm_origin";
+    const LEGACY_CRM_ORIGIN = "https://xt.tlh666.cn";
     const STORAGE_KEY = "cc_auth_session";
     let authToken = null;
     let authUser = null;
@@ -2971,6 +2973,32 @@
     function clearSessionStorage() {
         gmDelete(STORAGE_KEY);
     }
+    /** Migrate the retired production endpoint without changing a custom/local deployment. */
+    function migrateLegacyCrmSettings() {
+        const api = gmGet(API_BASE_STORAGE_KEY), origin = gmGet(CRM_ORIGIN_STORAGE_KEY);
+        const isLegacy = (value, path) => {
+            try {
+                const url = new URL(value);
+                return url.origin === LEGACY_CRM_ORIGIN && !url.username && !url.password &&
+                    !url.search && !url.hash && url.pathname.replace(/\/+$/, "") === path;
+            } catch { return false; }
+        };
+        const oldApi = isLegacy(api, "/api/product-collections"), oldOrigin = isLegacy(origin, "");
+        if (!oldApi && !oldOrigin) {
+            // Legacy sessions without an explicit endpoint belonged to the previous default server.
+            if (!api && !origin && gmGet(STORAGE_KEY)) clearAuth();
+            return;
+        }
+        try {
+            // An explicitly saved non-legacy API remains authoritative (for example localhost).
+            const nextOrigin = api && !oldApi ? new URL(api).origin : origin && !oldOrigin ? new URL(origin).origin : new URL(DEFAULT_API_BASE).origin;
+            if (oldApi || !api) gmSet(API_BASE_STORAGE_KEY, `${nextOrigin}/api/product-collections`);
+            if (oldOrigin || !origin) gmSet(CRM_ORIGIN_STORAGE_KEY, nextOrigin);
+            // Credentials issued for the old server are never silently sent to a different origin.
+            if (oldApi || !api) clearAuth();
+        } catch { /* An invalid custom address remains available for correction in the connect dialog. */ }
+    }
+    migrateLegacyCrmSettings();
     function getApiBase() {
         const stored = gmGet(API_BASE_STORAGE_KEY);
         return (stored || DEFAULT_API_BASE).replace(/\/$/, "");
@@ -3187,7 +3215,7 @@
             collectorNote: product.collectorNote,
             sourceCollectedAt: product.collectedAt,
             collectorMode: "full-product",
-            collectorVersion: "2.4.0",
+            collectorVersion: "2.4.1",
             rawData: product,
             ...options,
         };
@@ -3624,7 +3652,6 @@
         launcherButton.dataset.state = state;
         launcherActionLabel.textContent = label || launcherAction?.label || "打开采集助手";
     }
-    const CRM_ORIGIN_STORAGE_KEY = "cc_crm_origin";
     function base64url(bytes) {
         let text = "";
         bytes.forEach((b) => { text += String.fromCharCode(b); });
@@ -3638,7 +3665,7 @@
             return new URL(getApiBase()).origin;
         }
         catch {
-            return "https://xt.tlh666.cn";
+            return "https://laiben.tlh666.cn";
         }
     }
     /**
@@ -3649,7 +3676,7 @@
     async function connectByApproval(crmOrigin, onWaiting, cancelled) {
         const origin = crmOrigin.trim().replace(/\/+$/, "");
         if (!/^https?:\/\/[^/]+$/.test(origin))
-            throw new Error("CRM 地址格式不正确，例如 https://xt.tlh666.cn");
+            throw new Error("CRM 地址格式不正确，例如 https://laiben.tlh666.cn");
         gmSet(CRM_ORIGIN_STORAGE_KEY, origin);
         gmSet(API_BASE_STORAGE_KEY, `${origin}/api/product-collections`);
         const extension = globalThis.__CC_EXTENSION__;
@@ -3702,7 +3729,7 @@
       <h2 style="margin:0 0 8px;font-size:18px;color:#333;">连接销途 CRM</h2>
       <p id="cc-connect-hint" style="margin:0 0 16px;font-size:13px;color:#666;line-height:1.6;">点击“连接 CRM”会打开 CRM 授权页。在 CRM 中登录你的账号并点击“授权”，采集器会自动完成连接。</p>
       <details style="margin-bottom:12px;font-size:12px;color:#888;"><summary style="cursor:pointer;">CRM 地址</summary>
-        <input id="cc-connect-origin" type="text" placeholder="https://xt.tlh666.cn"
+        <input id="cc-connect-origin" type="text" placeholder="https://laiben.tlh666.cn"
           style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #d9d9d9;border-radius:6px;margin-top:8px;font-size:13px;" /></details>
       <div id="cc-login-error" style="color:#ff4d4f;font-size:12px;min-height:18px;margin-bottom:8px;"></div>
       <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
@@ -4931,7 +4958,7 @@
     (async function init() {
         if (!isTopFrame())
             return;
-        console.log("[CC] 商品采集器 v2.4.0 已加载");
+        console.log("[CC] 商品采集器 v2.4.1 已加载");
         await initAuth();
         const code = detectPlatform();
         const platform = platforms[code];

@@ -70,7 +70,7 @@ export async function productCollectionRoutes(app:FastifyInstance){
       return reply.code(201).send({data:product})
     }catch(error){await client.query('ROLLBACK');if((error as {code?:string}).code==='23505')return reply.code(409).send({error:'SKU_EXISTS',message:'该产品 SKU 已存在，请更换货号。'});throw error}finally{client.release()}
   })
-  app.get('/collector-script.user.js',async(_request,reply)=>{const script=await readFile(resolve(process.cwd(),'scripts','1688-product-collector.user.js'),'utf8');return reply.type('application/javascript; charset=utf-8').header('Content-Disposition','inline; filename="1688-product-collector.user.js"').send(script)})
+  app.get('/collector-script.user.js',async(_request,reply)=>{const script=await readFile(resolve(process.cwd(),'scripts','1688-product-collector.user.js'),'utf8');return reply.header('Cache-Control','no-store').type('application/javascript; charset=utf-8').header('Content-Disposition','inline; filename="1688-product-collector.user.js"').send(script)})
 
   app.get('/session',async(request,reply)=>{
     const identity=await getCollectorIdentity(request,reply)
@@ -108,7 +108,7 @@ export async function productCollectionRoutes(app:FastifyInstance){
       return {data:{key:plainKey,user:{id:user.id,email:user.email,username:user.display_name,displayName:user.display_name,teams:[]}}}
     }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
   })
-  app.get('/collector-extension.zip',async(_request,reply)=>reply.type('application/zip').header('Content-Disposition','attachment; filename="xiaotu-1688-collector.zip"').send(await collectorExtensionZip()))
+  app.get('/collector-extension.zip',async(_request,reply)=>reply.header('Cache-Control','no-store').type('application/zip').header('Content-Disposition','attachment; filename="xiaotu-1688-collector.zip"').send(await collectorExtensionZip()))
 
   app.post('/access-key',{preHandler:requirePermission('collection:create')},async(request)=>{
     const plainKey=`crm1688_${randomBytes(24).toString('base64url')}`

@@ -67,7 +67,8 @@
     "test:1688-listing-sync": "tsx scripts/test-1688-listing-sync.ts",
     "test:connection-delete": "tsx scripts/test-connection-delete.ts",
     "test:console-token-workspace": "tsx scripts/test-console-token-workspace.ts",
-    "test:catalog-quotations": "tsx scripts/test-catalog-quotations.ts"
+    "test:catalog-quotations": "tsx scripts/test-catalog-quotations.ts",
+    "test:collector-origin": "node scripts/test-collector-origin.mjs"
   },
   "dependencies": {
     "@fastify/cors": "^11.3.0",
