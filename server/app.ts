@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import cors from '@fastify/cors'
 import jwt from '@fastify/jwt'
 import { config } from './config.js'
+import { ADMIN_ROLE_MODE } from './auth.js'
 import { checkDatabase } from './db.js'
 import { authRoutes } from './routes/auth.js'
 import { userRoutes } from './routes/users.js'
@@ -68,7 +69,7 @@ export async function buildApp() {
 
   app.get('/api/health', async () => {
     const database = await checkDatabase()
-    return { status: 'ok', service: 'ai-crm-api', database: database.database, time: database.now }
+    return { status: 'ok', service: 'ai-crm-api', database: database.database, time: database.now, adminRoleMode:ADMIN_ROLE_MODE }
   })
   await app.register(authRoutes, { prefix: '/api/auth' })
   await app.register(userRoutes, { prefix: '/api/users' })
