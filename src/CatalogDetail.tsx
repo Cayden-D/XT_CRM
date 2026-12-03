@@ -1,3 +1,4 @@
+import PurchaseHistoryPanel from './PurchaseHistoryPanel'
 import { useCallback, useEffect, useState } from 'react'
 import { ExternalLink, LoaderCircle, Plus, X } from 'lucide-react'
 import { ApiError, type SessionUser } from './api'
@@ -53,6 +54,7 @@ export default function CatalogDetail({ user, listingId, close, changed, openPla
           {l.attributes.length > 0 && <><h4 className="catalog-subtitle">平台属性（{l.attributes.length}）</h4><dl className="catalog-attrs">{l.attributes.map((a, i) => <div key={`${a.name}-${i}`}><dt>{a.name}</dt><dd>{a.value}</dd></div>)}</dl></>}
           {l.skus.length > 0 && <><h4 className="catalog-subtitle">规格（{l.skus.length}）</h4><div className="shop-table-scroll"><table className="shop-table"><thead><tr><th>规格</th><th>价格</th><th>库存</th></tr></thead><tbody>{l.skus.map((s, i) => <tr key={s.spec_id ?? i}><td>{s.attributes.map(a => a.value).join(' / ') || s.spec_id || '—'}</td><td>{s.price != null ? `¥${s.price}` : '—'}</td><td>{s.stock ?? '—'}</td></tr>)}</tbody></table></div></>}
         </section>
+        <PurchaseHistoryPanel scope={{kind:'listing',id:listingId}} user={user}/>
         {detail.product
           ? <ProfileEditor key={detail.product.id} productId={detail.product.id} category={detail.product.category} canEdit={canEdit} setError={setError} onSaved={text => { changed(text); close() }} />
           : <section className="attr-section catalog-start" aria-label="补充资料"><h3>长宽高、重量、箱规和其他资料</h3>

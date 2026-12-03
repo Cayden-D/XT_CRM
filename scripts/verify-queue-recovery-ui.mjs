@@ -34,7 +34,7 @@ try{
    return reply({data,total:data.length,page:1,pageSize:24,facets:{all:data.length,pending:stage==='pending'?1:0,queue:stage==='queue'?1:0,attention:stage==='attention'?1:0,promoted:0,published:0}})
   }
   if(path==='/api/integrations/1688/agent/queue')return reply({data:{settings:[{id:shop,display_name:'本公司店铺',enabled:true}],jobs:[{id:jobId,collected_product_id:id,connection_id:shop,title,display_name:'本公司店铺',status,attempts:1,message:'等待处理',product_id:null,draft_id:null,updated_at:new Date().toISOString()}],total:1,page:1,pageSize:20}})
-  if(path==='/api/users/team')return reply({data:{unlimited:true,credits:100,perListing:1}})
+  if(path==='/api/users/team')return reply({data:{unlimited:true,credits:100,perImage:2}})
   throw new Error(`Unexpected API ${req.method()} ${path}`)
  })
  const base=`${process.env.CRM_UI_URL??'http://127.0.0.1:5178'}/${name}.html`

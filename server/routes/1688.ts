@@ -4,7 +4,6 @@ import { validateLogistics } from '../../shared/1688-logistics.js'
 import { titleLength, titleLimit } from '../../shared/1688-title.js'
 import { publishTemplateRoutes } from './1688-publish-template.js'
 import { fillPublishTemplate } from '../integrations/1688-publish-template.js'
-import { randomBytes } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { categoryPath } from '../integrations/1688-categories.js'
@@ -16,7 +15,7 @@ import { agent1688Routes } from './1688-agent.js'
 import { agentImageRoutes } from './1688-images.js'
 import { collectionQueueRoutes } from './1688-queue.js'
 import { buildSkuRows, mapReviewedVariants, platformSaleValues, saleDimensions, skuKey, type SkuRow } from '../../shared/1688-skus.js'
-import { appCredentials, callProductApi, connectionToken, getGrant, IntegrationError, parseBusinessData, parsePlatformJson, publicConnectionColumns, recordOperation, saveConnection, stateHash, testMember, uploadPhoto } from '../integrations/1688.js'
+import { callProductApi, IntegrationError, parseBusinessData, parsePlatformJson, publicConnectionColumns, recordOperation, testMember, uploadPhoto } from '../integrations/1688.js'
 import { createDraftFromProduct, MIN_WHOLESALE, wholesaleRanges } from '../integrations/1688-drafts.js'
 import { loadReviewedVariants } from '../integrations/1688-collected-skus.js'
 import { chargeListing, refundListing } from '../integrations/teams.js'
@@ -160,7 +159,7 @@ export async function publishDraft(request: Pick<FastifyRequest,'params'|'body'|
       if(binding)throw new IntegrationError('PRODUCT_ALREADY_BOUND','该产品已关联平台商品，不能再新建发布。',409)
       const claimed = await claim.query("UPDATE integration_1688_publish_drafts SET status='submitting',updated_at=now() WHERE id=$1 AND tenant_id=$2 AND revision=$3 AND status IN ('draft','failed') RETURNING id", [id, request.authUser.tenantId, revision])
       if (!claimed.rows.length) throw new IntegrationError('DRAFT_CONFLICT', '草稿已变更或正在提交，不能重复发布。', 409)
-      // A collected product costs the team credits; taken here so a shortage leaves the draft untouched.
+      // Charge only modified pictures actually used in this draft; a shortage rolls the claim back.
       chargedTeam = await chargeListing(claim, request.authUser.tenantId, request.authUser.sub, row.product_id, id)
       await claim.query('COMMIT')
     }catch(error){await claim.query('ROLLBACK');throw error}finally{claim.release()}
@@ -210,7 +209,7 @@ async function connectionUsage(id: string, tenantId: string) {
 }
 
 export async function integration1688Routes(app: FastifyInstance) {
-  await tokenAuthorizationRoutes(app,'product')
+  await tokenAuthorizationRoutes(app)
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof IntegrationError) return reply.code(error.statusCode).send({ error: error.code, message: error.message })
     if (error instanceof z.ZodError) return reply.code(400).send({ error: 'VALIDATION_ERROR', message: '字段格式不正确。', details: error.flatten() })
@@ -227,41 +226,22 @@ export async function integration1688Routes(app: FastifyInstance) {
 
   app.get('/connections', { preHandler: requirePermission('integration:read') }, async request => {
     const rows = await db.query(`SELECT ${publicConnectionColumns},listings_synced_through,listings_full_synced_at FROM integration_1688_connections WHERE tenant_id=$1 ORDER BY created_at`, [request.authUser.tenantId])
-    return { data: rows.rows, configured: Boolean(process.env.ALI1688_APP_KEY && process.env.ALI1688_APP_SECRET && process.env.ALI1688_REDIRECT_URI) }
+    return { data: rows.rows, configured: Boolean(process.env.ALI1688_APP_KEY && process.env.ALI1688_APP_SECRET) }
   })
-  app.post('/authorizations', { preHandler: requirePermission('integration:manage') }, async request => {
-    const credentials = appCredentials()
-    const state = randomBytes(32).toString('hex')
-    await db.query('INSERT INTO integration_1688_oauth_states(state_hash,tenant_id,created_by,app_key,redirect_uri,expires_at)VALUES($1,$2,$3,$4,$5,now()+interval \'10 minutes\')', [stateHash(state), request.authUser.tenantId, request.authUser.sub, credentials.appKey, credentials.redirect])
-    const url = new URL('https://auth.1688.com/oauth/authorize')
-    url.search = new URLSearchParams({ client_id: credentials.appKey, site: '1688', redirect_uri: credentials.redirect, state }).toString()
-    return { data: { authorizationUrl: url.href } }
-  })
-  app.post('/authorizations/complete', { preHandler: requirePermission('integration:manage') }, async (request, reply) => {
-    const input = z.object({ callbackUrl: z.string().url().max(8192) }).parse(request.body)
-    const credentials = appCredentials()
-    const callback = new URL(input.callbackUrl), expected = new URL(credentials.redirect)
-    if (callback.origin !== expected.origin || callback.pathname !== expected.pathname || callback.searchParams.getAll('code').length !== 1 || callback.searchParams.getAll('state').length !== 1 || callback.searchParams.has('error')) throw new IntegrationError('INVALID_CALLBACK', '请填写本次成功授权的完整回跳地址。', 400)
-    const code = callback.searchParams.get('code'), state = callback.searchParams.get('state')
-    if (!code || !state) throw new IntegrationError('INVALID_CALLBACK', '回跳地址缺少授权码或 state。', 400)
-    const consumed = await db.query(`UPDATE integration_1688_oauth_states SET consumed_at=now() WHERE state_hash=$1 AND tenant_id=$2 AND created_by=$3 AND app_key=$4 AND redirect_uri=$5 AND consumed_at IS NULL AND expires_at>now() RETURNING state_hash`, [stateHash(state), request.authUser.tenantId, request.authUser.sub, credentials.appKey, credentials.redirect])
-    if (!consumed.rows.length) throw new IntegrationError('INVALID_STATE', '授权状态无效、过期或已使用，请重新发起。', 409)
-    const start = Date.now()
-    try {
-      const row = await saveConnection(request.authUser.tenantId, request.authUser.sub, await getGrant({ code }))
-      await recordOperation(request.authUser.tenantId, row.id, request.authUser.sub, 'oauth.authorize', start, undefined, request.id)
-      await audit(request.authUser.tenantId, request.authUser.sub, row.id, '1688.authorize', request.id)
-      return reply.code(201).send({ data: row })
-    } catch (error) { await recordOperation(request.authUser.tenantId, null, request.authUser.sub, 'oauth.authorize', start, error, request.id); throw error }
-  })
+  // Reject stale clients before consuming a state or exchanging any authorization code.
+  for (const path of ['/authorizations', '/authorizations/complete']) {
+    app.post(path, { preHandler: requirePermission('integration:manage') }, async () => {
+      throw new IntegrationError('TOKEN_AUTH_REQUIRED', '商品应用仅支持 Token 授权，请使用控制台的“已授权token”。', 410)
+    })
+  }
   app.post('/connections/:id/test', { preHandler: requirePermission('integration:manage') }, async request => {
     const { id } = idSchema.parse(request.params)
     return { data: await testMember(id, request.authUser.tenantId, request.authUser.sub, request.id) }
   })
   app.post('/connections/:id/refresh', { preHandler: requirePermission('integration:manage') }, async request => {
     const { id } = idSchema.parse(request.params)
-    await connectionToken(id, request.authUser.tenantId, request.authUser.sub, true)
-    return { data: { refreshed: true } }
+    await connectionExists(id, request.authUser.tenantId)
+    throw new IntegrationError('TOKEN_AUTH_REQUIRED', '商品应用仅支持 Token 授权，请使用“更新 Token”保存控制台的新 Token。', 409)
   })
   app.post('/connections/:id/disable', { preHandler: requirePermission('integration:manage') }, async request => {
     const { id } = idSchema.parse(request.params)

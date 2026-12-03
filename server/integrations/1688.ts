@@ -33,10 +33,10 @@ export function appCredentials(purpose: AppPurpose = 'product') {
   const [appKey, secret, redirect] = purpose === 'performance'
     ? [config.ALI1688_PERFORMANCE_APP_KEY, config.ALI1688_PERFORMANCE_APP_SECRET, config.ALI1688_PERFORMANCE_REDIRECT_URI]
     : [config.ALI1688_APP_KEY, config.ALI1688_APP_SECRET, config.ALI1688_REDIRECT_URI]
-  if (!appKey || !secret || !redirect) {
+  if (!appKey || !secret || (purpose === 'performance' && !redirect)) {
     throw new IntegrationError('NOT_CONFIGURED', purpose === 'performance' ? '1688 绩效应用尚未配置。' : '1688 应用尚未配置。', 503)
   }
-  return { appKey, secret, redirect }
+  return { appKey, secret, redirect: redirect ?? '' }
 }
 
 async function encryptionKey() {

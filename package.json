@@ -12,6 +12,7 @@
     "test:api": "tsx scripts/test-api.ts",
     "test:customers": "tsx scripts/test-customers.ts",
     "test:customer-ops": "tsx scripts/test-customer-ops.ts",
+    "test:customer-products": "tsx scripts/test-customer-products.ts",
     "test:dashboard": "tsx scripts/test-dashboard.ts",
     "test:catalog-pages": "tsx scripts/test-catalog-pages.ts",
     "test:chat-text": "tsx scripts/test-chat-text.ts",

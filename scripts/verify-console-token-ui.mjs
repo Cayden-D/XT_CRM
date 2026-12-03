@@ -8,16 +8,26 @@ let browser
 try{
  await mkdir(output,{recursive:true})
  await writeFile(paths[0],`<html lang="zh-CN"><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/${name}.tsx"></script></body></html>`)
- await writeFile(paths[1],`import React from'react';import{createRoot}from'react-dom/client';import Product from'./src/1688Page';import Performance from'./src/PerformancePage';import'./src/styles.css';import'./src/1688.css';import'./src/redesign.css';const user={permissions:location.search.includes('readonly')?['integration:read','performance:read']:['*'],roles:[]};createRoot(document.getElementById('root')!).render(<main style={{maxWidth:1400,margin:'auto',padding:16}}><h2>商品应用</h2><Product user={user} view="connections"/><h2>绩效应用</h2><Performance user={user} view="connections"/></main>);`)
+ await writeFile(paths[1],`import React from'react';import{createRoot}from'react-dom/client';import Product from'./src/1688Page';import Performance from'./src/PerformancePage';import OAuthReturn from'./src/OAuthReturn';import'./src/styles.css';import'./src/1688.css';import'./src/redesign.css';const user={permissions:location.search.includes('readonly')?['integration:read','performance:read']:['*'],roles:[]};createRoot(document.getElementById('root')!).render(location.search.includes('oauth=')?<OAuthReturn/>:<main style={{maxWidth:1400,margin:'auto',padding:16}}><h2>商品应用</h2><Product user={user} view="connections"/><h2>绩效应用</h2><Performance user={user} view="connections"/></main>);`)
  browser=await chromium.launch({headless:true,channel:'chrome'})
- const page=await browser.newPage({viewport:{width:1440,height:1100}}),errors=[],writes=[],rows={product:[],performance:[]}
- let fail=false,configured=true
+ const page=await browser.newPage({viewport:{width:1440,height:1100}}),errors=[],writes=[],rows={product:[],performance:[{id:randomUUID(),display_name:'绩效测试店铺',authorization_type:'console_token',status:'connected',account_role:'main',access_expires_at:null,refresh_expires_at:null}]}
+ let fail=false,configured=true,oauthFails=false
+ const base=`${process.env.CRM_UI_URL??'http://127.0.0.1:5178'}/${name}.html`
  page.on('pageerror',e=>errors.push(e.message))
  await page.route('**/api/**',async route=>{
   const req=route.request(),url=new URL(req.url()),purpose=url.pathname.includes('/performance/')?'performance':'product'
   const reply=(data,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(data)})
   if(url.pathname.endsWith('/connections'))return reply({data:rows[purpose],configured})
+  if(url.pathname==='/api/integrations/1688/performance/authorizations'){
+   writes.push({purpose,method:'webStart'});return reply({data:{authorizationUrl:`${base}?oauth=1&code=fixture&state=fixture`}})
+  }
+  if(url.pathname==='/api/integrations/1688/performance/authorizations/complete'){
+   writes.push({purpose,method:'webComplete'});assert.match(req.postDataJSON().callbackUrl,/code=fixture/);
+   if(oauthFails)return reply({message:'授权状态无效，请重新发起。'},409)
+   rows.performance=[{...rows.performance[0],authorization_type:'oauth',access_expires_at:'2027-01-01T00:00:00Z',refresh_expires_at:'2027-12-01T00:00:00Z'}];return reply({data:rows.performance[0]},201)
+  }
   if(url.pathname.endsWith('/authorizations/token')){
+   assert.equal(purpose,'product','performance never posts a console Token')
    assert.equal(req.method(),'POST');assert.ok(!url.search);const data=req.postDataJSON();writes.push({purpose,...data})
    if(fail){fail=false;return reply({error:'TOKEN_AUTH_FAILED',message:'Token 验证失败，请核对控制台授权状态。'},400)}
    const row={id:data.connectionId??randomUUID(),display_name:`${purpose==='product'?'商品':'绩效'}测试店铺`,member_id:'fixture',ali_id:'123456789',login_id:'fixture',authorization_type:'console_token',status:'connected',account_role:'main',access_expires_at:null,refresh_expires_at:null}
@@ -26,10 +36,11 @@ try{
   if(url.pathname==='/api/integrations/1688/connections/nope')return reply({data:[]})
   throw new Error(`Unexpected API ${req.method()} ${url.pathname}`)
  })
- const base=`${process.env.CRM_UI_URL??'http://127.0.0.1:5178'}/${name}.html`
  await page.goto(base)
  await page.getByRole('button',{name:'商品应用 Token 授权',exact:true}).waitFor()
- assert.equal(await page.getByRole('button',{name:'授权商品应用',exact:true}).count(),1)
+ assert.equal(await page.getByRole('button',{name:'授权商品应用',exact:true}).count(),0)
+ assert.equal(await page.getByRole('button',{name:'绩效应用 Token 授权',exact:true}).count(),0)
+ assert.equal(await page.getByRole('button',{name:'重新网页授权 绩效测试店铺',exact:true}).count(),1)
  assert.equal(await page.getByRole('button',{name:'授权绩效应用',exact:true}).count(),1)
  await page.getByRole('button',{name:'商品应用 Token 授权',exact:true}).click()
  let dialog=page.getByRole('dialog',{name:'商品应用 Token 授权',exact:true})
@@ -53,21 +64,38 @@ try{
  await dialog.getByLabel('已授权 Token',{exact:true}).fill('console-ui-replacement-fixture')
  await dialog.getByRole('button',{name:'验证并更新',exact:true}).click();await dialog.waitFor({state:'hidden'})
  assert.equal(writes.at(-1).connectionId,rows.product[0].id)
- await page.getByRole('button',{name:'绩效应用 Token 授权',exact:true}).click()
- dialog=page.getByRole('dialog',{name:'绩效应用 Token 授权',exact:true});await dialog.getByLabel('已授权 Token',{exact:true}).fill('console-ui-perf-secret-fixture')
- await dialog.getByRole('button',{name:'验证并授权',exact:true}).click();await dialog.waitFor({state:'hidden'})
- assert.equal(writes.at(-1).purpose,'performance')
- assert.equal(await page.getByRole('button',{name:/^刷新 .* 令牌$/}).count(),0,'console tokens show update instead of OAuth refresh')
- await page.getByRole('button',{name:'绩效应用 Token 授权',exact:true}).click()
+ assert.equal(await page.getByRole('button',{name:/^刷新 .* 令牌$/}).count(),0,'product connections only offer Token updates')
+ // A historical product OAuth row offers conversion through the same Token form.
+ rows.product[0].authorization_type='oauth';await page.reload();await page.getByText('商品测试店铺',{exact:true}).waitFor()
+ assert.equal(await page.getByRole('button',{name:'更新 商品测试店铺 Token',exact:true}).count(),1)
+ assert.equal(await page.getByRole('button',{name:/^刷新 .* 令牌$/}).count(),0)
+ await page.getByRole('button',{name:'商品应用 Token 授权',exact:true}).click()
  await page.keyboard.press('Escape');await page.getByRole('dialog').waitFor({state:'hidden'})
- await page.getByRole('button',{name:'绩效应用 Token 授权',exact:true}).click()
- assert.equal(await page.getByRole('dialog').getByLabel('已授权 Token',{exact:true}).inputValue(),'')
- await page.keyboard.press('Escape')
+ await page.getByRole('button',{name:'商品应用 Token 授权',exact:true}).click()
+ assert.equal(await page.getByRole('dialog').getByLabel('已授权 Token',{exact:true}).inputValue(),'');await page.keyboard.press('Escape')
+ // The performance browser trip only completes against its own app, then preserves the connection ID.
+ const perfId=rows.performance[0].id
+ await page.getByRole('button',{name:'重新网页授权 绩效测试店铺',exact:true}).click()
+ await page.getByText('绩效应用授权完成，请在店铺授权页点击「验证」确认主账号。正在返回…',{exact:true}).waitFor()
+ assert.equal(rows.performance[0].id,perfId)
+ assert.equal(writes.filter(w=>w.method==='webComplete').length,1)
+ assert.equal(await page.evaluate(()=>location.search),'','callback secrets are removed from the address bar')
+ await page.goto(base);await page.getByText('绩效测试店铺',{exact:true}).waitFor()
+ assert.equal(await page.getByRole('button',{name:'刷新 绩效测试店铺',exact:true}).count(),1)
+ assert.equal(await page.getByRole('button',{name:'绩效应用 Token 授权',exact:true}).count(),0)
+ // Missing session hints still use only performance; failed callbacks never fall back to product.
+ oauthFails=true;await page.goto(`${base}?oauth=1&code=fixture&state=fixture`)
+ await page.getByText('授权状态无效，请重新发起。',{exact:true}).waitFor()
+ assert.equal(writes.filter(w=>w.method==='webComplete').length,2)
+ await page.evaluate(()=>sessionStorage.setItem('crm:1688-authorization','product'))
+ await page.goto(`${base}?oauth=old&code=fixture&state=fixture`)
+ await page.getByText('商品应用已改为仅支持 Token 授权，请返回店铺授权页使用控制台的“已授权token”。',{exact:true}).waitFor()
+ assert.equal(writes.filter(w=>w.method==='webComplete').length,2,'old product callbacks never call an authorization API')
  assert.equal(await page.evaluate(()=>Object.keys(localStorage).some(key=>/token|secret/i.test(key))),false)
  await page.goto(`${base}?readonly`);await page.getByText('商品测试店铺',{exact:true}).waitFor()
  assert.equal(await page.getByRole('button',{name:/Token (授权|更新)|^更新 .* Token$/}).count(),0)
- configured=false;await page.goto(base)
+ configured=false;await page.goto(base);await page.getByText('商品测试店铺',{exact:true}).waitFor()
  assert.equal(await page.getByRole('button',{name:'商品应用 Token 授权',exact:true}).isDisabled(),true)
  assert.deepEqual(errors,[])
- console.log(JSON.stringify({newAuthorization:'ok',purposeIsolation:'ok',updateConnection:'ok',maskedToken:'ok',noPrefill:'ok',retryError:'ok',keyboard:'ok',noBrowserPersistence:'ok',readonly:'ok',missingConfig:'ok',responsive:'320/768/1024/1440',screenshots:output,livePlatformCalls:0}))
+ console.log(JSON.stringify({productTokenOnly:'ok',performanceWebOnly:'ok',legacyConversion:'ok',callbackIsolation:'ok',purposeIsolation:'ok',updateConnection:'ok',maskedToken:'ok',noPrefill:'ok',retryError:'ok',keyboard:'ok',noBrowserPersistence:'ok',readonly:'ok',missingConfig:'ok',responsive:'320/768/1024/1440',screenshots:output,livePlatformCalls:0}))
 }finally{await browser?.close();await Promise.all(paths.map(path=>rm(path,{force:true})))}

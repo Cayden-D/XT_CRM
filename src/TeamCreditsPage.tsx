@@ -19,7 +19,7 @@ type CreditActivity = {
   name: string
   unlimited: boolean
   credits: number
-  perListing: number
+  perImage: number
   ledger: CreditEntry[]
   total: number
   page: number
@@ -63,7 +63,7 @@ export default function TeamCreditsPage() {
     {activity && <>
       <dl className="team-credits-summary">
         <div><dt>积分余额</dt><dd><strong>{activity.unlimited ? '不限额度' : pointsFormat.format(activity.credits)}</strong>{!activity.unlimited && ' 积分'}</dd></div>
-        {!activity.unlimited && <div><dt>采集商品上品费用</dt><dd><strong>{pointsFormat.format(activity.perListing)}</strong> 积分 / 件</dd></div>}
+        {!activity.unlimited && <div><dt>改动图片单价</dt><dd><strong>{pointsFormat.format(activity.perImage)}</strong> 积分 / 张（主图、详情、SKU）</dd></div>}
       </dl>
       <section className="team-credits-activity" aria-labelledby="team-credits-records" aria-busy={loading}>
         <h3 id="team-credits-records">积分明细</h3>

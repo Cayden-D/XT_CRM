@@ -127,8 +127,10 @@ try{
   await db.query("INSERT INTO integration_1688_oauth_states(state_hash,tenant_id,created_by,app_key,redirect_uri,expires_at)VALUES($1,$2,$3,$4,$5,now()+interval '10 minutes')",[stateHash(productState),tenantId,actor,product.appKey,product.redirect])
   const callback=(state:string)=>{const url=new URL(perf.redirect);url.searchParams.set('code','mock-code');url.searchParams.set('state',state);return url.href}
   assert.equal((await request('POST',`${base}/authorizations/complete`,{callbackUrl:callback(productState)})).statusCode,409)
+  await saveConnection(tenantId,actor,{access_token:'legacy-console-perf',expires_in:0,aliId,resource_owner:'shop-main'},Date.now(),'performance','console_token')
   const completed=await request('POST',`${base}/authorizations/complete`,{callbackUrl:callback(authUrl.searchParams.get('state')!)});assert.equal(completed.statusCode,201,completed.body)
   assert.equal(completed.json().data.id,perfConnection.id,'re-authorizing the same shop updates its performance connection')
+  assert.equal(completed.json().data.authorization_type,'oauth','a historical console Token is replaced by browser authorization in place')
   assert.equal((await request('POST',`${base}/authorizations/complete`,{callbackUrl:callback(authUrl.searchParams.get('state')!)})).statusCode,409,'state is single-use')
 
   // Operation logs are separated by app.

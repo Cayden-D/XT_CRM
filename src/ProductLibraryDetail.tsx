@@ -1,3 +1,5 @@
+import PurchaseHistoryPanel from './PurchaseHistoryPanel'
+import type { SessionUser } from './api'
 import { useState } from 'react'
 import { ExternalLink, Package, Pencil, X } from 'lucide-react'
 import { catalogTypes } from '../shared/product-library'
@@ -6,7 +8,7 @@ import { useLibraryDialog } from './ProductLibraryEditor'
 import { formatMoney } from './ProductLibraryFields'
 import type { LibraryProduct } from './productLibraryApi'
 
-export default function ProductLibraryDetail({product:p,close,edit}:{product:LibraryProduct;close:()=>void;edit?:()=>void}){
+export default function ProductLibraryDetail({product:p,user,close,edit}:{product:LibraryProduct;user?:SessionUser;close:()=>void;edit?:()=>void}){
   const [image,setImage]=useState(p.images[0]??''),ref=useLibraryDialog(),f=p.financials
   return <div className="pl-layer"><button className="pl-scrim" aria-label="关闭产品详情" onClick={close}/><section className="pl-dialog pl-detail" ref={ref} role="dialog" aria-modal="true" aria-labelledby="pl-detail-title" onKeyDown={e=>{if(e.key==='Escape')close()}}>
     <header><div><h2 id="pl-detail-title">产品资料</h2><p>{p.sku}</p></div><div className="pl-header-actions">{edit&&<button className="pl-secondary" onClick={edit}><Pencil size={15}/>编辑资料</button>}<button className="pl-icon" aria-label="关闭产品详情" onClick={close}><X size={20}/></button></div></header>
@@ -17,6 +19,7 @@ export default function ProductLibraryDetail({product:p,close,edit}:{product:Lib
         {p.reference_url&&<a className="pl-external" href={p.reference_url} target="_blank" rel="noreferrer">查看参考链接<ExternalLink size={13}/></a>}
         {p.listings.length>0?<p className="pl-help">平台关联：{p.listings.map(l=>`${l.shop??'1688'} · ${l.offer_id}`).join('；')}</p>:<p className="pl-help">来源：系统手动建档</p>}
       </div></div>
+      {user&&<PurchaseHistoryPanel scope={{kind:'product',id:p.id}} user={user}/>}
       {p.description&&<section><h3>产品介绍</h3><p className="pl-description">{p.description.replace(/<[^>]*>/g,' ').replace(/&nbsp;/g,' ')}</p></section>}
       <section><h3>SKU 与单件核算（{p.variants.length}）</h3>{p.variants.length?<div className="pl-table-wrap"><table className="pl-sku-table"><thead><tr><th>规格</th><th>售价</th><th>成本</th><th>税费</th><th>其他费用</th><th>预估利润</th><th>利润率</th><th>库存</th></tr></thead><tbody>{p.variants.map(v=><tr key={v.id}><td><div className="pl-sku-name">{v.image_url&&<img src={v.image_url} alt={v.label} referrerPolicy="no-referrer"/>}<div><b>{v.label}</b><small>{Object.entries(v.attributes).map(([k,x])=>`${k}：${x}`).join(' · ')}</small></div></div></td>{[v.financials.sale,v.financials.cost,v.financials.tax,v.financials.other,v.financials.profit].map((n,i)=><td key={i} className={i===4&&n!=null&&n<0?'pl-loss':''}>{formatMoney(n,p.base_currency)}</td>)}<td>{v.financials.margin==null?'未核算':`${v.financials.margin}%`}</td><td>{v.stock==null?'未录入':Number(v.stock)}</td></tr>)}</tbody></table></div>:<p className="pl-help">使用产品默认定价。</p>}</section>
       {p.prices.length>0&&<section><h3>阶梯报价</h3><div className="pl-table-wrap"><table className="pl-sku-table"><thead><tr><th>起订量</th><th>单价</th><th>客户等级</th><th>有效期</th></tr></thead><tbody>{p.prices.map((r,i)=><tr key={i}><td>≥ {Number(r.min_quantity)}</td><td>{formatMoney(Number(r.unit_price),p.base_currency)}</td><td>{r.customer_level??'全部等级'}</td><td>{r.valid_from??'不限'} 至 {r.valid_until??'不限'}</td></tr>)}</tbody></table></div></section>}

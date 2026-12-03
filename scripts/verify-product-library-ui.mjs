@@ -53,6 +53,7 @@ try{
       docs.set(id,p);const existing=records.findIndex(r=>r.id===id);if(existing>=0)records[existing]=p;else records.unshift(p)
       return reply({data:p},req.method()==='POST'?201:200)
     }
+    if(path.startsWith('/api/customer-products/'))return reply({data:[],total:0,page:1,pageSize:10,summary:{order_count:0,quantity:null,amount:null,refunded_orders:0,customers:0,products:0},gaps:{unidentified_items:0,unlinked_orders:0},shops:[]})
     if(path.startsWith('/api/products/library/products/'))return reply({data:docs.get(path.split('/').pop())})
     platformCalls++;throw new Error(`Unexpected API request ${req.method()} ${path}`)
   })

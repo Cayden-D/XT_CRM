@@ -1,3 +1,4 @@
+import { customerProductRoutes } from './routes/customer-products.js'
 import { albumManagerRoutes } from './routes/album-manager.js'
 import { ZodError } from 'zod'
 import Fastify from 'fastify'
@@ -74,6 +75,7 @@ export async function buildApp() {
   await app.register(accountRoutes, { prefix: '/api/accounts' })
   await app.register(productRoutes, { prefix: '/api/products' })
   await app.register(productLibraryRoutes, { prefix: '/api/products' })
+  await app.register(customerProductRoutes, { prefix: '/api/customer-products' })
   await app.register(productAttributeRoutes, { prefix: '/api/products' })
   await app.register(productCatalogRoutes, { prefix: '/api/products' })
   await app.register(productCollectionRoutes, { prefix: '/api/product-collections' })

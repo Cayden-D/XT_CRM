@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg'
 import { config } from '../config.js'
+import { billingImageKey, publishedImageKeys } from './image-billing.js'
 import { db } from '../db.js'
 import { IntegrationError } from './1688.js'
 import { isQwenModel, QWEN_MODELS, type QwenModel } from '../llm/qwen.js'
@@ -7,11 +8,11 @@ import { IMAGE_MODELS, type ImageModelId } from '../llm/apimart-image.js'
 
 /**
  * Teams: a top-level account (opened by the super administrator) and the sub-accounts it opened. The super administrator
- * chooses each team's text and image model and gives it credits; listing a collected product on 1688 costs
- * CREDITS_PER_LISTING. The super administrator's own team is not limited and sets the defaults for background work that
+ * chooses each team's text and image model and gives it credits; modified pictures used when listing a collected
+ * product cost CREDITS_PER_IMAGE each. The super administrator's own team is not limited and sets the defaults for background work that
  * belongs to no one in particular.
  */
-export const CREDITS_PER_LISTING = 10
+export const CREDITS_PER_IMAGE = 2
 export const DEFAULT_IMAGE_MODEL: ImageModelId = 'gpt-image-2.5-flare'
 export const TEXT_MODEL_CHOICES = QWEN_MODELS
 export const IMAGE_MODEL_CHOICES = IMAGE_MODELS
@@ -43,41 +44,75 @@ export async function defaultTeam(tenantId: string): Promise<Pick<Team, 'textMod
   return owner ? teamByOwner(tenantId, owner.id) : { textModel: config.QWEN_DEFAULT_MODEL, imageModel: DEFAULT_IMAGE_MODEL }
 }
 
-const insufficient = (credits: number) => new IntegrationError('CREDITS_INSUFFICIENT', `团队积分不足：采集商品上架每件需 ${CREDITS_PER_LISTING} 积分，当前剩余 ${credits}。请联系超级管理员调整额度。`, 402)
+const insufficient = (credits: number, imageCount: number) => new IntegrationError('CREDITS_INSUFFICIENT', `团队积分不足：本次改动 ${imageCount} 张图片 × ${CREDITS_PER_IMAGE} 积分，需 ${imageCount * CREDITS_PER_IMAGE} 积分，当前剩余 ${credits}。请联系超级管理员调整额度。`, 402)
 
-/** Checked before any paid work (AI pictures) starts for a collected product. */
-export async function requireListingCredits(tenantId: string, userId: string) {
+/** Check the actual planned batch before generation; final settlement is based on submitted, applied pictures. */
+export async function requireListingCredits(tenantId: string, userId: string, imageCount: number) {
+  if (!Number.isSafeInteger(imageCount) || imageCount < 0) throw new IntegrationError('IMAGE_BILLING_INVALID', '图片计费数量无效。', 409)
   const team = await teamOf(tenantId, userId)
-  if (!team.unlimited && team.credits < CREDITS_PER_LISTING) throw insufficient(team.credits)
+  if (!team.unlimited && team.credits < imageCount * CREDITS_PER_IMAGE) throw insufficient(team.credits, imageCount)
   return team
 }
 
-async function ledger(client: Queryable, tenantId: string, ownerId: string, delta: number, balance: number, reason: 'adjust' | 'publish' | 'refund', actorId: string | null, refId: string | null, note: string | null) {
-  await client.query('INSERT INTO team_credit_ledger(tenant_id,owner_user_id,delta,balance_after,reason,note,ref_id,actor_id)VALUES($1,$2,$3,$4,$5,$6,$7,$8)', [tenantId, ownerId, delta, balance, reason, note, refId, actorId])
+type BillingSnapshot = { imageCount: number; perImage: number; assetIds: string[] }
+async function ledger(client: Queryable, tenantId: string, ownerId: string, delta: number, balance: number, reason: 'adjust' | 'publish' | 'refund', actorId: string | null, refId: string | null, note: string | null, snapshot?: BillingSnapshot) {
+  await client.query('INSERT INTO team_credit_ledger(tenant_id,owner_user_id,delta,balance_after,reason,note,ref_id,actor_id,image_count,credits_per_image,image_asset_ids)VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)', [tenantId, ownerId, delta, balance, reason, note, refId, actorId, snapshot?.imageCount ?? null, snapshot?.perImage ?? null, snapshot?.assetIds ?? null])
 }
 
-/**
- * Takes the listing's credits before the platform call, inside the caller's transaction (a shortage rolls the claim back).
- * Returns the team charged, or null when nothing was taken (unlimited team, or not a collected product).
- */
+/** The durable asset application, current shop and final draft all have to agree; queue report counters are not a bill. */
+export async function listingImageBill(client: Queryable, tenantId: string, productId: string, draftId: string): Promise<BillingSnapshot> {
+  const draft = (await client.query('SELECT connection_id,data_body FROM integration_1688_publish_drafts WHERE id=$1 AND tenant_id=$2 AND product_id=$3', [draftId, tenantId, productId])).rows[0]
+  if (!draft) throw new IntegrationError('DRAFT_NOT_FOUND', '计费发布草稿不存在。', 404)
+  const submitted = publishedImageKeys(draft.data_body?.formValues ?? {})
+  const assets = (await client.query(`SELECT a.id,a.photo_url FROM image_assets a WHERE a.tenant_id=$1 AND a.status='completed'
+    AND a.photo_status='uploaded' AND a.photo_connection_id=$2 AND a.applied_to IS NOT NULL
+    AND (a.applied_to->>'productId'=$3 OR EXISTS(SELECT 1 FROM collected_products p
+      WHERE p.tenant_id=$1 AND p.product_id=$3::uuid AND p.id::text=a.applied_to->>'collectedProductId'))
+    ORDER BY a.id`, [tenantId, draft.connection_id, productId])).rows
+  const seen = new Set<string>(), assetIds: string[] = []
+  for (const asset of assets) {
+    const key = billingImageKey(asset.photo_url)
+    if (key && submitted.has(key) && !seen.has(key)) { seen.add(key); assetIds.push(asset.id) }
+  }
+  return { imageCount: assetIds.length, perImage: CREDITS_PER_IMAGE, assetIds }
+}
+
+const lockBill = (client: Queryable, tenantId: string, draftId: string) => client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`listing-credits:${tenantId}:${draftId}`])
+/** Net outstanding charges preserve unknown results, allow a refunded retry and support old fixed-price refunds. */
+const outstanding = async (client: Queryable, tenantId: string, draftId: string, ownerId?: string) => (await client.query(`SELECT owner_user_id,-sum(delta)::int AS amount FROM team_credit_ledger
+  WHERE tenant_id=$1 AND ref_id=$2 AND reason IN ('publish','refund') AND ($3::uuid IS NULL OR owner_user_id=$3)
+  GROUP BY owner_user_id HAVING sum(delta)<0`, [tenantId, draftId, ownerId ?? null])).rows
+
+/** Takes credits in the caller's draft-claim transaction. Repeated calls for an outstanding bill take nothing more. */
 export async function chargeListing(client: Queryable, tenantId: string, userId: string, productId: string, draftId: string) {
   const collected = (await client.query('SELECT 1 FROM collected_products WHERE tenant_id=$1 AND product_id=$2 LIMIT 1', [tenantId, productId])).rows.length > 0
   if (!collected) return null
+  await lockBill(client, tenantId, draftId)
+  const existing = await outstanding(client, tenantId, draftId)
+  if (existing.length) return existing[0].owner_user_id as string
   const team = await teamOf(tenantId, userId, client)
   if (team.unlimited) return null
-  const row = (await client.query('UPDATE team_ai_settings SET credits=credits-$2,updated_at=now() WHERE owner_user_id=$1 AND credits>=$2 RETURNING credits', [team.ownerId, CREDITS_PER_LISTING])).rows[0]
-  if (!row) throw insufficient(team.credits)
-  await ledger(client, tenantId, team.ownerId, -CREDITS_PER_LISTING, row.credits, 'publish', userId, draftId, null)
+  const snapshot = await listingImageBill(client, tenantId, productId, draftId), amount = snapshot.imageCount * snapshot.perImage
+  if (!amount) return null
+  const row = (await client.query('UPDATE team_ai_settings SET credits=credits-$3,updated_at=now() WHERE owner_user_id=$1 AND tenant_id=$2 AND credits>=$3 RETURNING credits', [team.ownerId, tenantId, amount])).rows[0]
+  if (!row) throw insufficient((await teamByOwner(tenantId, team.ownerId, client)).credits, snapshot.imageCount)
+  await ledger(client, tenantId, team.ownerId, -amount, row.credits, 'publish', userId, draftId, `改动图片 ${snapshot.imageCount} 张 × ${snapshot.perImage} 积分`, snapshot)
   return team.ownerId
 }
 
-/** Gives the credits back when the platform definitely refused the listing. */
+/** Refund exactly the persisted outstanding amount once, including historical ten-credit bills. */
 export async function refundListing(tenantId: string, ownerId: string, actorId: string, draftId: string) {
   const client = await db.connect()
   try {
     await client.query('BEGIN')
-    const row = (await client.query('UPDATE team_ai_settings SET credits=credits+$3,updated_at=now() WHERE tenant_id=$1 AND owner_user_id=$2 RETURNING credits', [tenantId, ownerId, CREDITS_PER_LISTING])).rows[0]
-    if (row) await ledger(client, tenantId, ownerId, CREDITS_PER_LISTING, row.credits, 'refund', actorId, draftId, '平台拒绝发布，退回积分')
+    await lockBill(client, tenantId, draftId)
+    const pending = (await outstanding(client, tenantId, draftId, ownerId))[0]
+    if (pending) {
+      const paid = (await client.query("SELECT image_count,credits_per_image,image_asset_ids FROM team_credit_ledger WHERE tenant_id=$1 AND owner_user_id=$2 AND ref_id=$3 AND reason='publish' ORDER BY created_at DESC,id DESC LIMIT 1", [tenantId, ownerId, draftId])).rows[0]
+      const snapshot = paid?.image_count && paid.image_count * paid.credits_per_image === pending.amount ? { imageCount: paid.image_count, perImage: paid.credits_per_image, assetIds: paid.image_asset_ids } : undefined
+      const row = (await client.query('UPDATE team_ai_settings SET credits=credits+$3,updated_at=now() WHERE tenant_id=$1 AND owner_user_id=$2 RETURNING credits', [tenantId, ownerId, pending.amount])).rows[0]
+      if (row) await ledger(client, tenantId, ownerId, pending.amount, row.credits, 'refund', actorId, draftId, '平台拒绝发布，按原扣费退回积分', snapshot)
+    }
     await client.query('COMMIT')
   } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
 }
@@ -103,7 +138,7 @@ export async function teamCreditActivity(tenantId: string, userId: string, reque
       LEFT JOIN products p ON p.id=d.product_id AND p.tenant_id=l.tenant_id
       ORDER BY l.created_at DESC,l.id DESC`, [...scope, pageSize, (page - 1) * pageSize])
     await client.query('COMMIT')
-    return { name: team.ownerName, unlimited: team.unlimited, credits: team.credits, perListing: CREDITS_PER_LISTING, ledger: rows, total, page, pageSize }
+    return { name: team.ownerName, unlimited: team.unlimited, credits: team.credits, perImage: CREDITS_PER_IMAGE, ledger: rows, total, page, pageSize }
   } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
 }
 

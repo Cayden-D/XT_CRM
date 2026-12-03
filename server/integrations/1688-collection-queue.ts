@@ -158,6 +158,10 @@ async function generateListingImages(job:QueueJob,source:Json,variants:Json[],ac
   }
   const batchScope=`batch_id=$1 AND tenant_id=$2 AND collected_product_id=$3 AND options->>'listingConnectionId'=$4 AND options->>'unchecked'='true'`
   const batchParams=[state.imageBatch,job.tenant_id,source.id,job.connection_id]
+  const plannedImages=state.imageBatch
+    ? Number((await db.query(`SELECT count(*)::int AS count FROM image_assets WHERE ${batchScope}`,batchParams)).rows[0].count)
+    : settings?GENERATED.length+(settings.auto_restyle_sku?skuImageGroups(variants).length:0):0
+  await requireListingCredits(job.tenant_id,actor.id,plannedImages)
   if(state.imageBatch&&Number(state.storageRevivals||0)<MAX_STORAGE_REVIVALS){
     const revived=(await db.query(`UPDATE image_assets SET status='processing',next_poll_at=now(),lease_until=NULL,error=NULL,updated_at=now()
       WHERE ${batchScope} AND applied_to IS NULL AND ${storageFailure} RETURNING id`,batchParams)).rows
@@ -264,8 +268,8 @@ async function processJob(job:QueueJob){
   const actor=await activeActor(job)
   const allowed=(await db.query(`SELECT 1 FROM integration_1688_collection_queue_settings q JOIN integration_1688_agent_settings a ON a.connection_id=q.connection_id JOIN integration_1688_connections c ON c.id=q.connection_id WHERE q.connection_id=$1 AND q.tenant_id=$2 AND q.enabled AND a.enabled AND c.status='connected'`,[job.connection_id,job.tenant_id])).rows[0]
   if(!allowed)throw new IntegrationError('QUEUE_DISABLED','队列或 Agent 模式已关闭，任务未发布。',409)
-  // The team must have the listing's credits before any paid work starts; they are taken when the listing is submitted.
-  const team=await requireListingCredits(job.tenant_id,actor.id)
+  // Model choice is independent of billing; generation checks its planned picture count below.
+  const team=await teamOf(job.tenant_id,actor.id)
   const variants=(await db.query('SELECT * FROM collected_product_variants WHERE collected_product_id=$1 AND tenant_id=$2 ORDER BY position',[source.id,job.tenant_id])).rows
   const images=checkedSource(source,variants)
   const previous=job.report||{}

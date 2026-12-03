@@ -3,10 +3,10 @@ import { AlertCircle, KeyRound, LoaderCircle, X } from 'lucide-react'
 import { request } from './api'
 
 type Connection={id:string;name:string}
-export default function ConsoleTokenAuthorization({purpose,connection,close,saved}:{purpose:'product'|'performance';connection?:Connection|null;close:()=>void;saved:()=>void}){
+export default function ConsoleTokenAuthorization({connection,close,saved}:{connection?:Connection|null;close:()=>void;saved:()=>void}){
   const [token,setToken]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState('')
   const dialog=useRef<HTMLElement>(null),secret=useRef<HTMLInputElement>(null)
-  const title=`${purpose==='product'?'商品':'绩效'}应用 Token ${connection?'更新':'授权'}`
+  const title=`商品应用 Token ${connection?'更新':'授权'}`
   useEffect(()=>{
     const previous=document.activeElement as HTMLElement|null,scroll=document.body.style.overflow
     document.body.style.overflow='hidden';secret.current?.focus()
@@ -16,7 +16,7 @@ export default function ConsoleTokenAuthorization({purpose,connection,close,save
     e.preventDefault();if(busy)return
     setBusy(true);setError('')
     try{
-      await request(`/api/integrations/1688${purpose==='performance'?'/performance':''}/authorizations/token`,{method:'POST',body:JSON.stringify({token:token.trim(),...(connection?{connectionId:connection.id}:{})})})
+      await request('/api/integrations/1688/authorizations/token',{method:'POST',body:JSON.stringify({token:token.trim(),...(connection?{connectionId:connection.id}:{})})})
       setToken('');saved()
     }catch(cause){setError(cause instanceof Error?cause.message:'Token 验证失败，请重试。');setBusy(false)}
   }
@@ -31,7 +31,7 @@ export default function ConsoleTokenAuthorization({purpose,connection,close,save
       {connection&&<p>更新店铺：<b>{connection.name}</b></p>}
       <p>在 1688 开放平台当前应用的「多用户授权」中，复制用户已确认授权后的「已授权token」。</p>
       <label>已授权 Token<input ref={secret} aria-label="已授权 Token" type="password" value={token} required minLength={16} maxLength={2048} autoComplete="off" autoCapitalize="none" spellCheck={false} disabled={busy} onChange={e=>setToken(e.target.value)} placeholder="粘贴控制台的已授权token"/></label>
-      <p className="shop-note">{purpose==='product'?'请使用商品应用的 Token。':'请使用绩效应用主账号的 Token。'}系统验证所属账号后建立连接，Token 由服务器加密保存；有效期由平台管理。</p>
+      <p className="shop-note">请使用商品应用的 Token。系统验证所属账号后建立连接，Token 由服务器加密保存；有效期由平台管理。</p>
       {error&&<p className="shop-local-error" role="alert"><AlertCircle size={15}/>{error}</p>}
     </div><footer><button type="button" className="shop-button" disabled={busy} onClick={close}>取消</button><button type="submit" className="shop-button primary" disabled={busy||!token.trim()}>{busy?<LoaderCircle size={16} className="spin"/>:<KeyRound size={16}/>}验证并{connection?'更新':'授权'}</button></footer></form>
   </section></div>

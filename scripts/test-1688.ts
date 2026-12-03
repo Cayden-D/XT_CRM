@@ -83,11 +83,8 @@ try{
   const stock=await request('POST',`/api/integrations/1688/listings/${listing.id}/stock`,{confirmed:true,stocks:[{specId:'spec-red',before:20,after:30}]});assert.equal(stock.statusCode,200,stock.body)
   assert.equal(stockPayload!['increaceModify'],'false');assert.equal(JSON.parse(stockPayload!['productStockChange'] as string)[0].skuStocks[0].skuId,'spec-red')
   const upload=await request('POST',`/api/integrations/1688/connections/${connection.id}/photos`,{albumId:'1',name:'test.png',mime:'image/png',content:Buffer.from([137,80,78,71,13,10,26,10,0]).toString('base64')});assert.equal(upload.statusCode,200,upload.body)
-  const state=await request('POST','/api/integrations/1688/authorizations');assert.equal(state.statusCode,200)
-  const url=new URL(state.json().data.authorizationUrl),callback=new URL(appCredentials().redirect)
-  currentAliId=`oauth-${marker}`;callback.searchParams.set('state',url.searchParams.get('state')!);callback.searchParams.set('code','mock-code')
-  const authorized=await request('POST','/api/integrations/1688/authorizations/complete',{callbackUrl:callback.href});assert.equal(authorized.statusCode,201,authorized.body)
-  const replay=await request('POST','/api/integrations/1688/authorizations/complete',{callbackUrl:callback.href});assert.equal(replay.statusCode,409)
+  assert.equal((await request('POST','/api/integrations/1688/authorizations')).statusCode,410)
+  assert.equal((await request('POST','/api/integrations/1688/authorizations/complete',{callbackUrl:'https://fixture.local/?state=old&code=old'})).statusCode,410)
   const key=await request('POST','/api/product-collections/access-key');assert.equal(key.statusCode,200,key.body)
   const imported=await app.inject({method:'POST',url:'/api/product-collections/import',headers:{'x-collector-key':key.json().data.key},payload:{source:'1688',sourceProductId:`test-${marker}`,sourceUrl:'https://detail.1688.com/offer/1.html',title:'测试发布商品',currency:'CNY',mainImageUrl:'https://example.org/photo.png',attributes:{材质:'棉'},variants:[{label:'红色',price:12,stock:20,attributes:{颜色:'红色'}}]}});assert.equal(imported.statusCode,201,imported.body)
   const collectionId=imported.json().data.id
@@ -149,7 +146,7 @@ try{
   const retry=await request('POST',`/api/integrations/1688/drafts/${draft.id}/publish`,{revision:2,confirmed:true});assert.equal(retry.statusCode,409);assert.equal(publishCalls,2)
   const reconcile=await request('POST',`/api/integrations/1688/drafts/${draft.id}/reconcile`,{offerId:platformProduct.productID});assert.equal(reconcile.statusCode,200,reconcile.body)
   assert.equal((await collectionState()).data[0].stage,'published','manual reconciliation also synchronizes the labels')
-  console.log(JSON.stringify({encryption:'ok',losslessIdentifiers:'ok',signature:'ok',refreshExpiry:'ok',concurrentRefresh:'ok',tenantIsolation:'ok',permissions:'ok',oauthReplay:'ok',collectionPromotion:'ok',independentVariants:'ok',draftRevision:'ok',requiredProperties:'ok',publishIdempotency:'ok',uncertainPublishGuard:'ok',reconciliation:'ok',manualPublishStatusSync:'ok',collectionFacetsSync:'ok',queueStatusFiltersSync:'ok',absoluteStockSpecId:'ok',staleStockGuard:'ok',photoMultipartSignature:'ok',skuMapping:'ok',mappingRevision:'ok',skuRuleRefresh:'ok',rulePreservation:'ok',ruleReloadGuard:'ok',ruleResponseGuard:'ok',ruleRaceGuard:'ok',livePlatformWrites:0}))
+  console.log(JSON.stringify({encryption:'ok',losslessIdentifiers:'ok',signature:'ok',refreshExpiry:'ok',concurrentRefresh:'ok',tenantIsolation:'ok',permissions:'ok',productOAuthBlocked:'ok',collectionPromotion:'ok',independentVariants:'ok',draftRevision:'ok',requiredProperties:'ok',publishIdempotency:'ok',uncertainPublishGuard:'ok',reconciliation:'ok',manualPublishStatusSync:'ok',collectionFacetsSync:'ok',queueStatusFiltersSync:'ok',absoluteStockSpecId:'ok',staleStockGuard:'ok',photoMultipartSignature:'ok',skuMapping:'ok',mappingRevision:'ok',skuRuleRefresh:'ok',rulePreservation:'ok',ruleReloadGuard:'ok',ruleResponseGuard:'ok',ruleRaceGuard:'ok',livePlatformWrites:0}))
 }finally{
   globalThis.fetch=originalFetch
   for(const id of tenantIds){await db.query('DELETE FROM audit_logs WHERE tenant_id=$1',[id]);await db.query('DELETE FROM tenants WHERE id=$1',[id])}

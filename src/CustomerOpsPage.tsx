@@ -1,3 +1,4 @@
+import PurchaseHistoryPanel from './PurchaseHistoryPanel'
 import { buyerLabel } from './buyerLabel'
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import './1688.css'
@@ -123,7 +124,7 @@ export default function CustomerOpsPage({user,view}:{user:SessionUser;view:View}
       <Note>购买数据来自已同步的 1688 订单（按订单修改时间同步，未补齐的历史订单不计入）；平台不提供买家姓名和联系方式，名称、电话等需在“资料”中手动维护。</Note>
     </>}
     {followupFor&&<FollowupModal customer={followupFor} close={()=>setFollowupFor(null)} saved={()=>{setFollowupFor(null);setNotice('跟进已记录');void load()}} setError={setError}/>}
-    {detail&&<DetailDrawer id={detail} options={options} canUpdate={canUpdate} canChat={canChat} close={()=>setDetail(null)} changed={()=>{void load();void loadOptions()}} setError={setError} setNotice={setNotice}/>}
+    {detail&&<DetailDrawer user={user} id={detail} options={options} canUpdate={canUpdate} canChat={canChat} close={()=>setDetail(null)} changed={()=>{void load();void loadOptions()}} setError={setError} setNotice={setNotice}/>}
   </div>
 }
 
@@ -141,7 +142,7 @@ function FollowupModal({customer,close,saved,setError}:{customer:Customer;close:
   </div><footer><button className="shop-button" onClick={close}>关闭</button><button className="shop-button primary" disabled={busy} onClick={()=>void submit()}>提交</button></footer></Modal>
 }
 
-function DetailDrawer({id,options,canUpdate,canChat,close,changed,setError,setNotice}:{id:string;options:Options;canUpdate:boolean;canChat:boolean;close:()=>void;changed:()=>void;setError:(t:string)=>void;setNotice:(t:string)=>void}) {
+function DetailDrawer({id,user,options,canUpdate,canChat,close,changed,setError,setNotice}:{id:string;user:SessionUser;options:Options;canUpdate:boolean;canChat:boolean;close:()=>void;changed:()=>void;setError:(t:string)=>void;setNotice:(t:string)=>void}) {
   const [data,setData]=useState<CustomerDetail|null>(null),[form,setForm]=useState<ProfileInput|null>(null),[busy,setBusy]=useState(false)
   const [agents,setAgents]=useState<{id:string;login_id:string;is_main:boolean}[]>([]),[accountSearch,setAccountSearch]=useState(''),[accounts,setAccounts]=useState<Account[]>([]),[newTag,setNewTag]=useState('')
   const [tagIds,setTagIds]=useState<string[]>([]),[order,setOrder]=useState(''),[chat,setChat]=useState<{title:string;data:ChatDetail}|null>(null)
@@ -163,6 +164,7 @@ function DetailDrawer({id,options,canUpdate,canChat,close,changed,setError,setNo
         <article><span>购买周期</span><strong>{data.customer.cycle_known?`${Math.round(data.customer.cycle)} 天`:'—'}</strong><small>{data.customer.overdue?'已超期未购':`最近交易 ${dateTime(data.customer.last_paid_at)}`}</small></article>
         <article><span>询单天数</span><strong>{data.customer.inquiry_days}</strong><small>最近咨询 {dateTime(data.customer.last_chat_at)}</small></article>
       </div>
+      <PurchaseHistoryPanel scope={{kind:'customer',id}} user={user}/>
       <h3 className="perf-chart-title">编辑资料</h3>
       <div className="shop-form-columns co-form">
         {field('name','客户名称')}{field('wangwangId','旺旺号')}{field('phone','电话号',30,'tel')}{field('wechat','微信账号',60)}{field('email','电子邮箱',120,'email')}{field('qq','QQ 号码',20)}

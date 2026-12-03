@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { db } from '../db.js'
 import { forgetAccount, hasPermission, requireAuth } from '../auth.js'
 import { IntegrationError } from '../integrations/1688.js'
-import { CREDITS_PER_LISTING, IMAGE_MODEL_CHOICES, listTeams, teamCreditActivity, teamOf, TEXT_MODEL_CHOICES, updateTeam } from '../integrations/teams.js'
+import { CREDITS_PER_IMAGE, IMAGE_MODEL_CHOICES, listTeams, teamCreditActivity, teamOf, TEXT_MODEL_CHOICES, updateTeam } from '../integrations/teams.js'
 import { IMAGE_MODEL_NAMES } from '../llm/apimart-image.js'
 
 /**
@@ -80,7 +80,7 @@ export async function userRoutes(app: FastifyInstance) {
     if (!fullAccess(request)) return reply.code(403).send({ error: 'FORBIDDEN', message: '只有超级管理员可以调整团队模型和额度。' })
   }
   app.get('/teams', { preHandler: superOnly }, async request => ({
-    data: await listTeams(tenant(request)), perListing: CREDITS_PER_LISTING,
+    data: await listTeams(tenant(request)), perImage: CREDITS_PER_IMAGE,
     textModels: TEXT_MODEL_CHOICES, imageModels: IMAGE_MODEL_CHOICES.map(id => ({ id, name: IMAGE_MODEL_NAMES[id] })),
   }))
   app.patch('/teams/:id', { preHandler: superOnly }, async request => {
@@ -91,10 +91,10 @@ export async function userRoutes(app: FastifyInstance) {
     }).strict().refine(v => v.textModel || v.imageModel || v.delta, '没有要保存的修改。').parse(request.body)
     return { data: await updateTeam(tenant(request), id, request.authUser.sub, input) }
   })
-  // The signed-in account's own team: credits left and what a listing costs.
+  // The signed-in account's team balance and price per modified picture.
   app.get('/team', { preHandler: requireAuth }, async request => {
     const team = await teamOf(tenant(request), request.authUser.sub)
-    return { data: { name: team.ownerName, unlimited: team.unlimited, credits: team.credits, perListing: CREDITS_PER_LISTING } }
+    return { data: { name: team.ownerName, unlimited: team.unlimited, credits: team.credits, perImage: CREDITS_PER_IMAGE } }
   })
   app.get('/team/credits', { preHandler: requireAuth }, async (request, reply) => {
     const { sub, permissions } = request.authUser

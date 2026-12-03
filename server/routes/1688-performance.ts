@@ -1,4 +1,3 @@
-import { tokenAuthorizationRoutes } from './1688-token-authorization.js'
 import { randomBytes } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
@@ -70,7 +69,13 @@ async function perfConnectionUsage(id: string, tenantId: string) {
 }
 
 export async function performanceRoutes(app: FastifyInstance) {
-  await tokenAuthorizationRoutes(app,'performance')
+  await app.register(async route => {
+    // Old clients may still send a secret here; never echo malformed bodies or log parser details.
+    route.setErrorHandler((_error, _request, reply) => reply.code(400).send({ error: 'WEB_AUTH_REQUIRED', message: '绩效应用仅支持网页授权，请点击“授权绩效应用”。' }))
+    route.post('/authorizations/token', { preHandler: requirePermission('performance:manage'), bodyLimit: 8192 }, async (_request, reply) => {
+      return reply.code(410).send({ error: 'WEB_AUTH_REQUIRED', message: '绩效应用仅支持网页授权，请点击“授权绩效应用”并使用主账号完成授权。' })
+    })
+  })
   app.get('/connections', { preHandler: readScope }, async request => {
     const rows = await db.query(`SELECT ${publicPerfConnectionColumns} FROM integration_1688_perf_connections WHERE tenant_id=$1 ORDER BY created_at`, [request.authUser.tenantId])
     return { data: rows.rows, configured: Boolean(config.ALI1688_PERFORMANCE_APP_KEY && config.ALI1688_PERFORMANCE_APP_SECRET && config.ALI1688_PERFORMANCE_REDIRECT_URI) }

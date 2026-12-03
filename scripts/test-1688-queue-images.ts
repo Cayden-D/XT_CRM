@@ -283,9 +283,9 @@ try {
   assert.deepEqual(state.report.skuPictures, { uploaded: 1, failed: 0 })
   assert.equal(visionCalls, before, 'nothing was screened: originals, generated pictures and the final check all skipped')
   assert.equal(state.report.imagesUnchecked, true)
-  // Listed: the team paid 10 credits for it.
-  assert.equal((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1', [actor])).rows[0].credits, 990)
-  assert.deepEqual((await db.query("SELECT reason,delta FROM team_credit_ledger WHERE owner_user_id=$1", [actor])).rows, [{ reason: 'publish', delta: -10 }])
+  // Eight modified main/detail pictures cost 16; the unchanged SKU picture is only rehosted.
+  assert.equal((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1', [actor])).rows[0].credits, 984)
+  assert.deepEqual((await db.query("SELECT reason,delta FROM team_credit_ledger WHERE owner_user_id=$1", [actor])).rows, [{ reason: 'publish', delta: -16 }])
   // The collected ladder is the quantity quote (three tiers at most); the platform's description structure is kept.
   assert.deepEqual(published.formValues.priceRange, [{ pricerange_beginAmount: 2, pricerange_price: 39 }, { pricerange_beginAmount: 10, pricerange_price: 35 }, { pricerange_beginAmount: 50, pricerange_price: 30 }])
   assert.deepEqual([published.formValues.description.smartDetail, published.formValues.description.sizeTableDescriptionBlackIdList], [{ kept: true }, '[1]'])
@@ -417,6 +417,13 @@ try {
   await addVariant(skuSource,2,'黑色加量装',cdn('sku-mark'))
   await addVariant(skuSource,3,'透明款',null)
   const beforeSkuSubmits=submits, originalSkuRows=(await db.query('SELECT * FROM collected_product_variants WHERE collected_product_id=$1 ORDER BY position',[skuSource])).rows
+  const savedSkuBalance=Number((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1',[actor])).rows[0].credits)
+  await db.query('UPDATE team_ai_settings SET credits=19 WHERE owner_user_id=$1',[actor])
+  const shortSku=await run(skuSource)
+  assert.equal(shortSku.status,'blocked');assert.match(shortSku.message,/10 张图片.*需 20 积分，当前剩余 19/)
+  assert.equal(submits,beforeSkuSubmits,'SKU pictures are included in the pre-generation budget')
+  await db.query('UPDATE team_ai_settings SET credits=$2 WHERE owner_user_id=$1',[actor,savedSkuBalance])
+  assert.deepEqual((await retry([skuSource])).json().data.queued,[skuSource])
   const skuJob=await run(skuSource)
   assert.equal(skuJob.status,'queued',skuJob.message)
   assert.match(skuJob.message,/微调 2 张 SKU 图/)
@@ -448,8 +455,10 @@ try {
   assert.equal(appliedSku.report.imageBatch,skuJob.report.imageBatch)
   assert.equal(albumUploads-beforeSkuUpload,10,'only unfinished SKU uploads are repeated')
   publishOfferId='990003'
+  const beforeSkuCredits=Number((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1',[actor])).rows[0].credits)
   const skuPublished=await run(skuSource)
   assert.equal(skuPublished.status,'published',skuPublished.message)
+  assert.equal(Number((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1',[actor])).rows[0].credits),beforeSkuCredits-20,'eight main/detail plus two unique SKU images cost twenty, despite eleven generation submissions')
   const finalVariants=(await db.query('SELECT source_variant_id,image_url FROM product_variants WHERE product_id=$1 ORDER BY position',[skuPublished.product_id])).rows
   const map=appliedSku.report.skuImageMap
   assert.deepEqual(finalVariants.map(v=>v.image_url),[map[cdn('sku-mark')],map[cdn('sku-white')],map[cdn('sku-mark')],null])

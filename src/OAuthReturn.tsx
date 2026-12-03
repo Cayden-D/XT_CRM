@@ -1,17 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { AlertCircle, CheckCircle2, LoaderCircle } from 'lucide-react'
-import { completeShopAuthorization } from './1688Api'
 import { completePerformanceAuthorization } from './performanceApi'
 
 /**
  * 1688 sends the browser back to the configured callback address (this site) with ?code=…&state=… after the shop owner
  * authorizes. This page finishes the authorization by itself — no copying of addresses — and returns to 店铺授权.
- * Which app started it is remembered for the trip (`rememberAuthorization`); without that note the product app is tried
- * first, then the performance app (a state belongs to exactly one of them, and a wrong guess consumes nothing).
+ * Only the performance app uses browser authorization. Old product callbacks are rejected locally.
  */
 const KEY = 'crm:1688-authorization'
-export type AuthorizationApp = 'product' | 'performance'
-export const rememberAuthorization = (app: AuthorizationApp) => { try { sessionStorage.setItem(KEY, app) } catch { /* private mode: the fallback order still works */ } }
+export const rememberAuthorization = () => { try { sessionStorage.setItem(KEY, 'performance') } catch { /* server validates the performance state */ } }
 export const isAuthorizationReturn = (search = window.location.search) => { const q = new URLSearchParams(search); return (q.has('code') && q.has('state')) || (q.has('error') && q.has('state')) }
 
 const SETTINGS = '#/settings/shops'
@@ -36,25 +33,13 @@ export default function OAuthReturn() {
     // The code is single-use: take it out of the address bar at once, so a reload cannot send it again.
     window.history.replaceState(null, '', `${window.location.origin}/${SETTINGS}`)
     if (query.has('error')) { setState({ kind: 'failed', text: '已取消 1688 授权，未连接任何店铺。' }); return }
-    const order: AuthorizationApp[] = app === 'performance' ? ['performance', 'product'] : ['product', 'performance']
-    const complete = { product: completeShopAuthorization, performance: completePerformanceAuthorization }
-    const done = { product: '1688 店铺授权完成，正在返回店铺授权页…', performance: '绩效应用授权完成，请在店铺授权页点击「验证」确认主账号。正在返回…' }
-    void (async () => {
-      let last: unknown
-      for (const which of order) {
-        try {
-          await complete[which](callbackUrl)
-          setState({ kind: 'done', text: done[which] })
-          setTimeout(backToSettings, 1500)
-          return
-        } catch (cause) {
-          last = cause
-          // Only "this state is not ours" moves on to the other app; any other answer is the real result.
-          if (!(cause instanceof Error && /授权状态无效|INVALID_STATE/.test(cause.message))) break
-        }
-      }
-      setState({ kind: 'failed', text: last instanceof Error ? last.message : '授权未完成，请回到店铺授权页重新发起。' })
-    })()
+    if (app === 'product') { setState({ kind: 'failed', text: '商品应用已改为仅支持 Token 授权，请返回店铺授权页使用控制台的“已授权token”。' }); return }
+    void completePerformanceAuthorization(callbackUrl).then(() => {
+      setState({ kind: 'done', text: '绩效应用授权完成，请在店铺授权页点击「验证」确认主账号。正在返回…' })
+      setTimeout(backToSettings, 1500)
+    }).catch(cause => {
+      setState({ kind: 'failed', text: cause instanceof Error ? cause.message : '授权未完成，请回到店铺授权页重新发起。' })
+    })
   }, [])
   return <div className="app-loading oauth-return">
     {state.kind === 'working' ? <LoaderCircle size={28} className="spin" /> : state.kind === 'done' ? <CheckCircle2 size={28} color="#16a34a" /> : <AlertCircle size={28} color="#c2410c" />}

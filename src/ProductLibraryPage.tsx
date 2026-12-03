@@ -59,7 +59,7 @@ export default function ProductLibraryPage({user,startCreating,onStarted}:{user:
       <Pagination page={page} pageSize={pageSize} total={data.total} onPage={setPage} onPageSize={setPageSize} unit="件"/>
     </>}
     {editing!==undefined&&<ProductLibraryEditor product={editing} groups={data?.groups??[]} close={()=>setEditing(undefined)} saved={p=>{setEditing(undefined);setNotice(`“${p.name}”已保存到系统产品目录`);void load()}}/>}
-    {detail&&<ProductLibraryDetail product={detail} close={()=>setDetail(null)} edit={update?()=>{setEditing(detail);setDetail(null)}:undefined}/>}
+    {detail&&<ProductLibraryDetail user={user} product={detail} close={()=>setDetail(null)} edit={update?()=>{setEditing(detail);setDetail(null)}:undefined}/>}
     {listing&&<CatalogDetail user={user} listingId={listing} close={()=>setListing('')} changed={()=>void load()}/>}
   </div>
 }

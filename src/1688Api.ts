@@ -30,10 +30,7 @@ export type PublishDraft = { id:string;connection_id:string;product_id:string;ca
 export type IntegrationOperation = { id:string;api_name:string;outcome:string;error_code:string|null;duration_ms:number;created_at:string;display_name:string|null }
 export type CategoryOption = { categoryID:string|number;name:string;categoryType?:number }
 export const getShopConnections = () => request<{data:ShopConnection[];configured:boolean}>(`${base}/connections`)
-export const startShopAuthorization = () => post<{data:{authorizationUrl:string}}>('/authorizations')
-export const completeShopAuthorization = (callbackUrl:string) => post<{data:ShopConnection}>('/authorizations/complete',{callbackUrl})
 export const testShopConnection = (id:string) => post(`/connections/${id}/test`)
-export const refreshShopToken = (id:string) => post(`/connections/${id}/refresh`)
 export type ShopConnectionUsage = { status:string; display_name:string; listings:number; bound:number; published:number; drafts:number; queue_jobs:number; agent_jobs:number }
 export const getShopConnectionUsage = (id:string) => request<{data:ShopConnectionUsage}>(`${base}/connections/${id}/usage`)
 export const deleteShopConnection = (id:string) => request<{data:{deleted:boolean}}>(`${base}/connections/${id}`,{method:'DELETE'})
