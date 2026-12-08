@@ -32,3 +32,4 @@
 
 .pl-card-finances dd small { display:block; margin-top:3px; font-size:10px; font-weight:400; }.pl-card-finances .pl-pending dd { color:#68798c; }
 @media(max-width:640px) { .commerce-page>.catalog-views button { white-space:nowrap; font-size:12px; gap:4px; padding:0 5px; }.commerce-page>.catalog-views button svg { flex-shrink:0; width:14px; } }
+@media(max-width:600px) { .pl-toolbar select { flex:1 1 calc(50% - 7px); } }

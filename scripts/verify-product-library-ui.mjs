@@ -14,12 +14,16 @@ try{
   await mkdir(output,{recursive:true})
   await writeFile(paths[0],`<html lang="zh-CN"><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/${name}.tsx"></script></body></html>`)
   await writeFile(paths[1],`import React from'react';import{createRoot}from'react-dom/client';import ProductCatalogPage from'./src/ProductCatalogPage';import'./src/styles.css';import'./src/1688.css';import'./src/redesign.css';const user={id:'fixture',tenantId:'fixture',displayName:'产品管理员',roles:[],permissions:location.search.includes('readonly')?['product:read']:['*']};createRoot(document.getElementById('root')!).render(<main style={{padding:20,maxWidth:1600,margin:'auto'}}><ProductCatalogPage user={user}/></main>);`)
-  const docs=new Map(),records=[]
+  const docs=new Map(),records=[],shops=[{id:randomUUID(),display_name:'本公司旗舰店'},{id:randomUUID(),display_name:'定制方案店铺'},{id:randomUUID(),display_name:'暂无在售商品店铺'}],requests=[]
   for(const [i,type] of ['stock','oem','odm','reference'].entries()){
     const id=randomUUID(),finance=f(128+i*20,i===3?null:68+i*10,6,4)
     const p={id,sku:`PRD-0${i+1}`,name:['便携数显车载充气泵 · 标准款','无线泡沫喷壶 · OEM 配色方案','智能空气循环扇 · ODM 设计方案','便携清洁电器 · 同行同类产品'][i],category:i%2===0?'车载电器':'清洁小家电',description:'产品资料示例，支持独立保存图片、规格及单件核算信息。',catalog_type:type,catalog_group:['车载电器','清洁电器','定制方案','清洁电器'][i],supplier_name:i===3?'同行电器':'本公司',reference_url:null,status:'active',base_currency:'CNY',catalog_revision:1,base_price:finance.sale,cost_price:finance.cost,tax_fee:6,other_fee:4,image_refs:[`https://fixture.invalid/product-${i}.png`],detail_image_refs:[],images:[`https://fixture.invalid/product-${i}.png`],detail_images:[],variants:[],attributes:[{label:'材质',value:'ABS',group_name:'产品特性',confirmed_at:new Date().toISOString()}],measurement:{revision:1,package_weight_g:500,carton_quantity:12},listings:i===0?[{id:randomUUID(),offer_id:'710001',shop:'本公司旗舰店',status:'published'}]:[],financials:finance,prices:[]}
     docs.set(id,p);records.push(p)
   }
+  records[0].listings[0].connection_id=shops[0].id
+  records[1].listings=[{id:randomUUID(),connection_id:shops[1].id,offer_id:'710002',shop:shops[1].display_name,status:'published'}]
+  records[2].listings=shops.slice(0,2).map((s,i)=>({id:randomUUID(),connection_id:s.id,offer_id:`71000${i+3}`,shop:s.display_name,status:'published'}))
+  records.push({...records[0],id:randomUUID(),name:'已下架产品应当过滤',listings:[{...records[0].listings[0],status:'expired'}]},{...records[3],id:randomUUID(),name:'本地停用产品应当过滤',status:'inactive'})
   const item=p=>({id:p.id,kind:'product',name:p.name,sku:p.sku,catalog_type:p.catalog_type,catalog_group:p.catalog_group,category:p.category,supplier_name:p.supplier_name,currency:p.base_currency,status:p.status,image_url:p.images[0]??null,listings:p.listings,sku_count:p.variants.length,updated_at:new Date().toISOString(),summary:{sale:range(p.financials.sale),cost:range(p.financials.cost),tax:range(p.financials.tax),profit:range(p.financials.profit),margin:range(p.financials.margin),incomplete:p.financials.profit==null?1:0,total:1}})
   browser=await chromium.launch({headless:true,channel:'chrome'})
   const page=await browser.newPage({viewport:{width:1440,height:1100}}),errors=[],saves=[],uploads=[]
@@ -35,13 +39,17 @@ try{
     const req=route.request(),url=new URL(req.url()),path=url.pathname,reply=(body,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(body)})
     if(path==='/api/products/library'&&req.method()==='GET'){
       if(failRead){failRead=false;return reply({message:'测试目录读取失败'},503)}
-      let rows=records.filter(p=>(!url.searchParams.get('search')||`${p.name}${p.sku}${p.supplier_name}`.includes(url.searchParams.get('search')))&&(!url.searchParams.get('group')||p.catalog_group===url.searchParams.get('group')))
+      requests.push(Object.fromEntries(url.searchParams))
+      const eligible=records.filter(p=>p.status!=='inactive'&&(!p.listings.length||p.listings.some(l=>l.status.trim().toLowerCase()==='published')))
+      let rows=eligible.filter(p=>(!url.searchParams.get('connectionId')||p.listings.some(l=>l.connection_id===url.searchParams.get('connectionId')&&l.status==='published'))&&(!url.searchParams.get('search')||`${p.name}${p.sku}${p.supplier_name}`.includes(url.searchParams.get('search')))&&(!url.searchParams.get('group')||p.catalog_group===url.searchParams.get('group')))
+      if(url.searchParams.get('origin')==='local')rows=rows.filter(p=>!p.listings.length)
+      if(url.searchParams.get('origin')==='platform')rows=rows.filter(p=>p.listings.length)
       const choices=rows.filter(p=>!url.searchParams.get('type')||p.catalog_type===url.searchParams.get('type'))
       const categories=[...new Set(choices.map(p=>p.category).filter(Boolean))].map(name=>({name,count:choices.filter(p=>p.category===name).length}))
       if(url.searchParams.get('category'))rows=rows.filter(p=>p.category===url.searchParams.get('category'))
       const facets=Object.fromEntries(['stock','oem','odm','reference','other'].map(t=>[t,rows.filter(p=>p.catalog_type===t).length]))
       if(url.searchParams.get('type'))rows=rows.filter(p=>p.catalog_type===url.searchParams.get('type'))
-      return reply({data:rows.map(item),total:rows.length,page:1,pageSize:24,groups:hideGroups?[]:[...new Set(records.map(p=>p.catalog_group))],categories,facets})
+      return reply({data:rows.map(item),total:rows.length,page:1,pageSize:24,groups:hideGroups?[]:[...new Set(eligible.filter(p=>!url.searchParams.get('connectionId')||p.listings.some(l=>l.connection_id===url.searchParams.get('connectionId'))).map(p=>p.catalog_group))],categories,shops,facets})
     }
     if(path==='/api/products/library/images'){
       assert.equal(req.method(),'POST');assert.ok(req.postDataJSON().content)
@@ -66,6 +74,20 @@ try{
     await page.setViewportSize({width,height:1100});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false,`no overflow at ${width}`)
     await page.screenshot({path:`${output}/catalog-${width}.png`,fullPage:true})
   }
+  assert.equal(await page.getByText('已下架产品应当过滤',{exact:true}).count(),0);assert.equal(await page.getByText('本地停用产品应当过滤',{exact:true}).count(),0)
+  const shopFilter=page.getByLabel('筛选产品店铺')
+  await shopFilter.selectOption(shops[0].id);await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===2)
+  assert.equal(requests.at(-1).connectionId,shops[0].id)
+  await page.getByLabel('筛选产品来源').selectOption('local');await page.getByRole('heading',{name:'没有符合条件的产品'}).waitFor()
+  assert.equal(await shopFilter.inputValue(),shops[0].id);assert.equal(await shopFilter.locator('option').count(),4)
+  await page.getByRole('button',{name:'清除筛选',exact:true}).click();await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===4);assert.equal(await shopFilter.inputValue(),'')
+  await shopFilter.selectOption(shops[1].id);await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===2)
+  await page.getByRole('button',{name:/^OEM 定制/}).click();await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===1)
+  assert.equal(requests.at(-1).connectionId,shops[1].id);assert.equal(requests.at(-1).type,'oem')
+  await page.getByRole('button',{name:/^全部产品/}).click();await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===2)
+  for(const width of [320,768,1024,1440]){await page.setViewportSize({width,height:1100});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);await page.screenshot({path:`${output}/shop-filter-${width}.png`,fullPage:true})}
+  await shopFilter.selectOption(shops[2].id);await page.getByRole('heading',{name:'没有符合条件的产品'}).waitFor();assert.equal(await shopFilter.inputValue(),shops[2].id)
+  await page.getByRole('button',{name:'清除筛选',exact:true}).click();await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===4)
   const classification=page.getByLabel('筛选产品分类')
   assert.equal(await classification.locator('optgroup[label="产品类目"] option').count(),2)
   await classification.selectOption('category:车载电器');await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===2)
@@ -140,5 +162,5 @@ try{
   await classification.selectOption('category:车载电器');await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===2)
   for(const width of [320,768,1024,1440]){await page.setViewportSize({width,height:1100});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);await page.screenshot({path:`${output}/category-filter-${width}.png`})}
   assert.deepEqual(errors,[]);assert.equal(platformCalls,0)
-  console.log(JSON.stringify({catalogLayout:'ok',detail:'ok',typeFilter:'ok',categoryFilter:'ok',emptyCustomGroups:'ok',compactView:'ok',localCreate:'ok',skuIdentity:'ok',imageUpload:'ok',profitPreview:'ok',measurement:'ok',saveError:'ok',readError:'ok',readOnly:'ok',responsive:'320/768/1024/1440',livePlatformCalls:0,screenshots:output}))
+  console.log(JSON.stringify({catalogLayout:'ok',detail:'ok',typeFilter:'ok',categoryFilter:'ok',shopFilter:'ok',shopEmptyAndReset:'ok',publishedOnly:'ok',emptyCustomGroups:'ok',compactView:'ok',localCreate:'ok',skuIdentity:'ok',imageUpload:'ok',profitPreview:'ok',measurement:'ok',saveError:'ok',readError:'ok',readOnly:'ok',responsive:'320/768/1024/1440',livePlatformCalls:0,screenshots:output}))
 }finally{await browser?.close();await Promise.all(paths.map(path=>rm(path,{force:true})))}
