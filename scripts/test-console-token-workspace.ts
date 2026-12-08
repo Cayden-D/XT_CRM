@@ -22,6 +22,7 @@ try{
  const post=(body:object,i=0)=>app.inject({method:'POST',url:'/api/integrations/1688/authorizations/token',headers:auth(i),payload:body})
  const shops=await app.inject({method:'GET',url:'/api/integrations/1688/authorizations/token/shops',headers:auth()})
  assert.equal(shops.statusCode,200,shops.body);assert.equal(shops.json().defaultAliId,main);assert.equal(shops.json().restricted,true)
+ assert.equal(shops.json().canAddShop,true)
  assert.deepEqual(new Set(shops.json().data.map((s:{aliId:string})=>s.aliId)),new Set([main,other,concurrent]));assert.ok(!shops.body.includes(second))
  assert.equal((await app.inject({method:'GET',url:'/api/integrations/1688/authorizations/token/shops',headers:auth(0,['integration:read'])})).statusCode,403)
  assert.equal((await post({token:rootToken,name:'没有选择账号'})).json().error,'TOKEN_WORKSPACE_SHOP_REQUIRED')
@@ -72,8 +73,42 @@ try{
  await db.query('INSERT INTO tenant_1688_shops(tenant_id,ali_id)VALUES($1,$2)',[tenants[1],'99100000005'])
  const ambiguous=await post({token:'workspace-selection-required-token'},1)
  assert.equal(ambiguous.statusCode,400,ambiguous.body);assert.equal(ambiguous.json().error,'TOKEN_WORKSPACE_SHOP_REQUIRED')
+ // Explicit manual registration expands only this workspace, atomically with the encrypted credential.
+ const firstBeforeManual=(await db.query('SELECT to_jsonb(c) AS data FROM integration_1688_connections c WHERE id=$1',[id])).rows[0].data
+ const manualId='99100000006',manualToken='manual-new-shop-token-fixture'
+ assert.equal((await post({token:manualToken,addShop:true})).statusCode,400)
+ assert.equal((await post({token:manualToken,addShop:true,aliId:'0'})).statusCode,400)
+ assert.equal((await post({token:manualToken,addShop:true,aliId:manualId,connectionId:id})).statusCode,400)
+ assert.equal((await post({token:manualToken,addShop:true,aliId:second})).json().error,'TOKEN_SHOP_ALREADY_ASSIGNED')
+ assert.equal((await post({token:manualToken,addShop:true,aliId:manualId,tenantId:tenants[1]})).statusCode,400)
+ const manual=await post({token:manualToken,addShop:true,aliId:manualId,name:'手动新增店铺'})
+ assert.equal(manual.statusCode,201,manual.body);assert.equal(manual.json().data.ali_id,manualId)
+ assert.equal((await db.query('SELECT tenant_id FROM tenant_1688_shops WHERE ali_id=$1',[manualId])).rows[0].tenant_id,tenants[0])
+ assert.equal((await decryptGrant((await db.query('SELECT token_ciphertext FROM integration_1688_connections WHERE id=$1',[manual.json().data.id])).rows[0].token_ciphertext)).access_token,manualToken)
+ assert.deepEqual((await db.query('SELECT to_jsonb(c) AS data FROM integration_1688_connections c WHERE id=$1',[id])).rows[0].data,firstBeforeManual)
+ assert.equal((await post({token:manualToken,addShop:true,aliId:manualId,name:'手动新增店铺'})).json().data.id,manual.json().data.id,'manual request retries are read-only')
+ assert.equal((await post({token:manualToken,addShop:true,aliId:'99100000007'})).statusCode,409)
+ assert.equal((await db.query("SELECT count(*)::int n FROM tenant_1688_shops WHERE ali_id='99100000007'")).rows[0].n,0,'duplicate credentials cannot add a stray account registration')
+ const listed=await app.inject({method:'GET',url:'/api/integrations/1688/authorizations/token/shops',headers:auth()})
+ assert.equal(listed.json().data.find((s:any)=>s.aliId===manualId).connectionId,manual.json().data.id)
+ const forbidden=await app.inject({method:'POST',url:'/api/integrations/1688/authorizations/token',headers:auth(0,['integration:read']),payload:{token:'forbidden-manual-token-fixture',aliId:'99100000008',addShop:true}})
+ assert.equal(forbidden.statusCode,403)
+ // Two workspaces racing for one previously unknown account cannot both acquire it.
+ const contested='99100000009',race=await Promise.all([post({token:'manual-race-first-token',aliId:contested,addShop:true},0),post({token:'manual-race-second-token',aliId:contested,addShop:true},1)])
+ assert.deepEqual(race.map(r=>r.statusCode).sort(),[201,409]);assert.equal(race.find(r=>r.statusCode===409)!.json().error,'TOKEN_SHOP_ALREADY_ASSIGNED')
+ assert.equal((await db.query('SELECT count(*)::int n FROM integration_1688_connections WHERE ali_id=$1',[contested])).rows[0].n,1)
+ // A failed audit must roll back both the new account scope and its Token.
+ await db.query(`ALTER TABLE audit_logs ADD CONSTRAINT manual_shop_audit_failure CHECK (tenant_id<>'${tenants[0]}'::uuid OR action<>'1688.console_token.save') NOT VALID`)
+ try{const failed=await post({token:'manual-rollback-secret-fixture',aliId:'99100000010',addShop:true});assert.equal(failed.statusCode,503,failed.body);assert.ok(!failed.body.includes('manual-rollback-secret-fixture'));assert.equal((await db.query("SELECT count(*)::int n FROM tenant_1688_shops WHERE ali_id='99100000010'")).rows[0].n,0);assert.equal((await db.query("SELECT count(*)::int n FROM integration_1688_connections WHERE ali_id='99100000010'")).rows[0].n,0)}finally{await db.query('ALTER TABLE audit_logs DROP CONSTRAINT manual_shop_audit_failure')}
+ // Adding a known-ID shop to a legacy unrestricted workspace does not invalidate existing unknown-ID connections.
+ const legacyTenant=(await db.query('INSERT INTO tenants(name,slug)VALUES($1,$2)RETURNING id',['legacy fixture',`legacy-${randomUUID()}`])).rows[0].id
+ tenants.push(legacyTenant);actors.push((await db.query("INSERT INTO users(tenant_id,email,display_name,status)VALUES($1,$2,'legacy fixture','active')RETURNING id",[legacyTenant,`${randomUUID()}@fixture.local`])).rows[0].id)
+ const legacy=await post({token:'legacy-unidentified-token-fixture'},2);assert.equal(legacy.statusCode,201,legacy.body)
+ const legacyNew=await post({token:'legacy-manual-new-token-fixture',aliId:'99100000011',addShop:true},2);assert.equal(legacyNew.statusCode,201,legacyNew.body)
+ assert.equal((await post({token:'legacy-rotated-token-fixture',connectionId:legacy.json().data.id},2)).statusCode,201)
+ assert.equal((await post({token:'legacy-known-rotated-token-fixture',connectionId:legacyNew.json().data.id,aliId:'99100000011'},2)).statusCode,201)
  assert.equal(platformCalls,0)
- console.log(JSON.stringify({workspaceGuardReproduced:'ok',defaultOwner:'ok',authorizedShopSelection:'ok',existingConnectionPreserved:'ok',noImplicitOverwrite:'ok',multipleConnectionsCoexist:'ok',duplicateIsReadOnly:'ok',credentialOwnershipStable:'ok',concurrency:'ok',crossWorkspaceBlocked:'ok',guardNotDisabled:'ok',platformCalls:0}))
+ console.log(JSON.stringify({workspaceGuardReproduced:'ok',defaultOwner:'ok',authorizedShopSelection:'ok',existingConnectionPreserved:'ok',noImplicitOverwrite:'ok',multipleConnectionsCoexist:'ok',duplicateIsReadOnly:'ok',credentialOwnershipStable:'ok',concurrency:'ok',crossWorkspaceBlocked:'ok',guardNotDisabled:'ok',manualNewShop:'ok',manualScopeRollback:'ok',manualCrossWorkspaceRace:'ok',legacyUnknownPreserved:'ok',platformCalls:0}))
 }finally{
  globalThis.fetch=originalFetch
  for(const tenant of tenants){await db.query('DELETE FROM audit_logs WHERE tenant_id=$1',[tenant]);await db.query('DELETE FROM tenants WHERE id=$1',[tenant])}

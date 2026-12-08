@@ -12,12 +12,13 @@ try{
  browser=await chromium.launch({headless:true,channel:'chrome'})
  const page=await browser.newPage({viewport:{width:1440,height:1100}}),errors=[],writes=[],rows={product:[],performance:[{id:randomUUID(),display_name:'绩效测试店铺',authorization_type:'console_token',status:'connected',account_role:'main',access_expires_at:null,refresh_expires_at:null}]}
  let fail=false,configured=true,oauthFails=false,failShopList=false
+ const workspaceShops=[{aliId:'123456789',label:'工作区主店铺'},{aliId:'987654321',label:'工作区其他店铺'}]
  const base=`${process.env.CRM_UI_URL??'http://127.0.0.1:5178'}/${name}.html`
  page.on('pageerror',e=>errors.push(e.message))
  await page.route('**/api/**',async route=>{
   const req=route.request(),url=new URL(req.url()),purpose=url.pathname.includes('/performance/')?'performance':'product'
   const reply=(data,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(data)})
-  if(url.pathname.endsWith('/authorizations/token/shops')){if(failShopList){failShopList=false;return reply({message:'工作区店铺读取暂时失败。'},503)}return reply({data:[{aliId:'123456789',label:'工作区主店铺'},{aliId:'987654321',label:'工作区其他店铺'}].map(s=>({...s,connectionId:rows.product.find(r=>r.ali_id===s.aliId)?.id??null})),defaultAliId:'123456789',restricted:true})}
+  if(url.pathname.endsWith('/authorizations/token/shops')){if(failShopList){failShopList=false;return reply({message:'工作区店铺读取暂时失败。'},503)}return reply({data:workspaceShops.map(s=>({...s,connectionId:rows.product.find(r=>r.ali_id===s.aliId)?.id??null})),defaultAliId:'123456789',restricted:true,canAddShop:true})}
   if(url.pathname.endsWith('/connections'))return reply({data:rows[purpose],configured})
   if(url.pathname==='/api/integrations/1688/performance/authorizations'){
    writes.push({purpose,method:'webStart'});return reply({data:{authorizationUrl:`${base}?oauth=1&code=fixture&state=fixture`}})
@@ -31,6 +32,7 @@ try{
    assert.equal(purpose,'product','performance never posts a console Token')
    assert.equal(req.method(),'POST');assert.ok(!url.search);const data=req.postDataJSON();writes.push({purpose,...data})
    if(fail){fail=false;return reply({error:'TOKEN_SAVE_FAILED',message:'Token 保存失败，请稍后重试。',details:{requestId:'fixture-token-diagnostic',stage:'save',code:'TOKEN_SAVE_FAILED'}},400)}
+   if(data.addShop){assert.match(data.aliId,/^[1-9]\d{0,29}$/);assert.equal(data.connectionId,undefined);if(!workspaceShops.some(s=>s.aliId===data.aliId))workspaceShops.push({aliId:data.aliId,label:data.name??`店铺账号 ${data.aliId}`})}
    const row={id:data.connectionId??randomUUID(),display_name:data.name??`${purpose==='product'?'商品':'绩效'}测试店铺`,member_id:'fixture',ali_id:data.aliId??'123456789',login_id:'fixture',authorization_type:'console_token',status:'connected',account_role:'main',access_expires_at:null,refresh_expires_at:null}
    rows[purpose]=data.connectionId?rows[purpose].map(r=>r.id===data.connectionId?row:r):[...rows[purpose],row];return reply({data:row},201)
   }
@@ -73,6 +75,7 @@ try{
  dialog=page.getByRole('dialog',{name:'商品应用 Token 更新',exact:true})
  assert.equal(await dialog.getByLabel('已授权 Token',{exact:true}).inputValue(),'','stored token is never returned or prefilled')
  assert.equal(await dialog.getByLabel('所属店铺',{exact:true}).isDisabled(),true);assert.equal(await dialog.getByLabel('所属店铺',{exact:true}).inputValue(),'987654321')
+ assert.equal(await dialog.getByRole('button',{name:'手动添加新店铺',exact:true}).count(),0,'updating a connection cannot enter manual registration')
  await dialog.getByLabel('已授权 Token',{exact:true}).fill('console-ui-replacement-fixture')
  await dialog.getByRole('button',{name:'更新 Token',exact:true}).click();await dialog.waitFor({state:'hidden'})
  assert.equal(writes.at(-1).connectionId,rows.product[0].id);assert.equal(writes.at(-1).aliId,'987654321')
@@ -96,6 +99,26 @@ try{
  dialog=page.getByRole('dialog',{name:'商品应用 Token 保存',exact:true})
  await dialog.getByText(/当前工作区的店铺账号均已保存/).waitFor()
  assert.equal(await dialog.locator('option:disabled').count(),2)
+ // Even when every configured account is saved, a new account can be entered explicitly.
+ const beforeManual=structuredClone(rows.product)
+ await dialog.getByRole('button',{name:'手动添加新店铺',exact:true}).click()
+ assert.equal(await dialog.getByLabel('所属店铺',{exact:true}).count(),0)
+ await dialog.getByLabel('店铺名称（可选）',{exact:true}).fill('列表外的新店铺')
+ await dialog.getByLabel('已授权 Token',{exact:true}).fill('manual-shop-ui-token-fixture')
+ await dialog.getByLabel('1688 主账号数字 ID',{exact:true}).fill('不是数字')
+ assert.equal(await dialog.getByRole('button',{name:'保存 Token',exact:true}).isDisabled(),true)
+ await dialog.getByLabel('1688 主账号数字 ID',{exact:true}).fill('222059999999')
+ for(const width of [320,768,1024,1440]){await page.setViewportSize({width,height:1000});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);await page.screenshot({path:`${output}/manual-new-shop-${width}.png`})}
+ await dialog.getByRole('button',{name:'从已有店铺选择',exact:true}).click();assert.equal(await dialog.getByLabel('所属店铺',{exact:true}).inputValue(),'')
+ await dialog.getByRole('button',{name:'手动添加新店铺',exact:true}).click();assert.equal(await dialog.getByLabel('1688 主账号数字 ID',{exact:true}).inputValue(),'222059999999')
+ fail=true;await dialog.getByRole('button',{name:'保存 Token',exact:true}).click();await dialog.getByRole('alert').waitFor()
+ assert.equal(workspaceShops.length,2,'failed save does not leave a workspace account registered')
+ assert.equal(await dialog.getByLabel('1688 主账号数字 ID',{exact:true}).inputValue(),'222059999999')
+ await dialog.getByRole('button',{name:'保存 Token',exact:true}).click();await dialog.waitFor({state:'hidden'})
+ assert.equal(rows.product.length,3);assert.deepEqual(rows.product.slice(0,2),beforeManual);assert.equal(writes.at(-1).addShop,true)
+ await page.getByText('列表外的新店铺',{exact:true}).waitFor()
+ await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).click();dialog=page.getByRole('dialog',{name:'商品应用 Token 保存',exact:true})
+ await dialog.locator('option[value="222059999999"]:disabled').waitFor({state:'attached'})
  await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'})
  failShopList=true
  await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).click()

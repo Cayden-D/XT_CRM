@@ -5,7 +5,7 @@ import { consoleTokenDiagnostic, consoleTokenFailure, saveConsoleToken } from '.
 import { IntegrationError, recordOperation } from '../integrations/1688.js'
 import { consoleTokenWorkspaceShops } from '../integrations/1688-workspace-shops.js'
 
-const input=z.object({token:z.string().trim().min(16).max(2048).regex(/^[A-Za-z0-9_.~-]+$/),connectionId:z.string().uuid().optional(),name:z.string().trim().min(1).max(100).optional(),aliId:z.string().regex(/^\d{1,30}$/).optional()}).strict()
+const input=z.object({token:z.string().trim().min(16).max(2048).regex(/^[A-Za-z0-9_.~-]+$/),connectionId:z.string().uuid().optional(),name:z.string().trim().min(1).max(100).optional(),aliId:z.string().regex(/^\d{1,30}$/).optional(),addShop:z.boolean().optional()}).strict()
 export async function tokenAuthorizationRoutes(app:FastifyInstance){
   await app.register(async route=>{
     // Never forward parsing details, provider echoes, or credential-bearing request bodies into errors/logs.

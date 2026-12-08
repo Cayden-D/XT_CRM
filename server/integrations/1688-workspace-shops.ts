@@ -17,5 +17,6 @@ export async function consoleTokenWorkspaceShops(tenantId:string,client?:PoolCli
     data:ids.map(aliId=>{const saved=names.find(row=>row.ali_id===aliId);return {aliId,label:saved?.display_name??`店铺账号 ${aliId}`,connectionId:saved?.id??null,status:saved?.status??null}}),
     defaultAliId:ids.includes(tenant.owner_id)?tenant.owner_id as string:ids.length===1?ids[0]:null,
     restricted:tenant.owner_id!==null||registered.length>0,
+    canAddShop:registry,
   }
 }
