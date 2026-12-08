@@ -139,6 +139,11 @@ export async function gateway(path: string, params: Record<string, string>, imag
     const secrets = [params.access_token,params.client_secret,params.refresh_token,config.ALI1688_APP_SECRET,config.ALI1688_PERFORMANCE_APP_SECRET].filter((v):v is string=>typeof v==='string')
     const safeCode = safeGatewayCode(code || nested.bizCode || response.status,secrets)
     const failure = gatewayFailure(safeCode,data,secrets)
+    if(path.includes('/product.increment.editInfo/')&&(data.success===false||data.success==='false'||nested.success===false||nested.success==='false')){
+      let detail=String(data.message??nested.message??nested.bizMsg??'平台拒绝修改').replace(/[\u0000-\u001f\u007f]/g,' ').slice(0,300)
+      for(const secret of secrets)detail=detail.split(secret).join('[redacted]')
+      throw new IntegrationError('ATTRIBUTE_UPDATE_REJECTED',`1688 拒绝属性更新：${detail}`,400)
+    }
     const photoMessage=photoUpload?photoUploadErrorMessage(safeCode):null
     if(photoMessage)throw new IntegrationError(safeCode,photoMessage,safeCode==='35'||safeCode==='36'?429:400)
     if(safeCode==='CHK_LOGISTICS_ITEM_NUM_ERROR')throw new IntegrationError(safeCode,'1688 件重尺校验未通过（CHK_LOGISTICS_ITEM_NUM_ERROR）：请核对物流件数及销售包装数据是否完整、符合平台规则。',400)
@@ -306,7 +311,7 @@ export async function testMember(id: string, tenantId: string, actorId: string, 
 }
 
 export async function callProductApi(id: string, tenantId: string, actorId: string, name: string, input: Record<string, unknown>, requestId?: string) {
-  const allowed = ['alibaba.product.delete','alibaba.product.list.get','alibaba.product.get','alibaba.category.searchByKeyword','alibaba.category.get','alibaba.new.product.getSchema','alibaba.new.product.getSubSchema','alibaba.new.product.add','alibaba.product.modifyStock','alibaba.photobank.album.getList','alibaba.photobank.album.getProfile','alibaba.photobank.album.add','alibaba.photobank.album.delete','alibaba.photobank.photo.getList','alibaba.photobank.photo.delete']
+  const allowed = ['product.increment.editInfo','com.alibaba.cbu.offer.quality.advice.query','alibaba.product.delete','alibaba.product.list.get','alibaba.product.get','alibaba.category.searchByKeyword','alibaba.category.get','alibaba.new.product.getSchema','alibaba.new.product.getSubSchema','alibaba.new.product.add','alibaba.product.modifyStock','alibaba.photobank.album.getList','alibaba.photobank.album.getProfile','alibaba.photobank.album.add','alibaba.photobank.album.delete','alibaba.photobank.photo.getList','alibaba.photobank.photo.delete']
   if (!allowed.includes(name)) throw new IntegrationError('API_NOT_SUPPORTED', '该接口尚未接入。', 400)
   const started = Date.now()
   let tokenVersion:string|undefined

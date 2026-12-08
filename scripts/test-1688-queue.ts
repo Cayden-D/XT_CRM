@@ -14,6 +14,7 @@ globalThis.fetch=async(input,init)=>{
   const url=String(input)
   if(url==='https://queue-fixture.invalid/compatible-mode/v1/chat/completions'){
     const body=JSON.parse(String(init?.body)),content=body.messages.at(-1).content
+    if(String(body.messages[0].content).includes('类目属性填写员'))return response({model:'qwen3.8-flash',choices:[{finish_reason:'stop',message:{content:JSON.stringify({fields:[],cannot:[]})}}]})
     if(Array.isArray(content)){
       vision++;if(stopOnAgent&&++stopVision===2)await disableQueue();const images=content.filter((item:any)=>item.type==='image_url')
       return response({model:'qwen3.8-flash',choices:[{finish_reason:'stop',message:{content:JSON.stringify({images:images.map((_:unknown,index:number)=>({index,readable:true,companyWatermark:{detected:imageRisk,name:imageRisk?'测试店铺有限公司':'',confidence:imageRisk?0.99:0},famousBrandLogo:{detected:false,name:'',confidence:0}}))})}}]})
@@ -62,12 +63,16 @@ try{
       return {source,job,workerId}
     }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
   }
+  await db.query('INSERT INTO shop_detail_append_settings(connection_id,enabled,updated_by)VALUES($1,true,$2)',[connection.id,actor.id])
+  await db.query("INSERT INTO shop_detail_append_images(connection_id,name,photo_url,width,height,position,created_by)VALUES($1,'公司信息','https://cbu01.alicdn.com/img/ibank/shop-company-tail.jpg',790,1800,0,$2)",[connection.id,actor.id])
   const clean=await fixture(7)
   assert.equal(await runClaimedCollectionQueueJob(clean.job.id,clean.workerId),true)
   const completed=(await db.query('SELECT * FROM integration_1688_collection_queue_jobs WHERE id=$1',[clean.job.id])).rows[0]
   assert.equal(completed.status,'published');assert.ok(completed.product_id);assert.ok(completed.draft_id);assert.equal(published,1)
   const draft=(await db.query('SELECT * FROM integration_1688_publish_drafts WHERE id=$1',[completed.draft_id])).rows[0]
   assert.equal(draft.data_body.formValues.title,'AI 棉质测试商品')
+  assert.ok(draft.data_body.formValues.description.detailList[0].content.includes('shop-company-tail.jpg'),'automatic queue appends only its own shop detail template')
+  assert.ok(!(await db.query('SELECT description FROM products WHERE id=$1',[completed.product_id])).rows[0].description.includes('shop-company-tail.jpg'),'shop footer does not contaminate the shared system product')
   assert.equal(draft.data_body.formValues.catProp['p-1'].text,'棉')
   assert.equal(draft.data_body.formValues.catProp['p-2'],'120')
   assert.equal(draft.data_body.formValues.catProp['p-3'],undefined)

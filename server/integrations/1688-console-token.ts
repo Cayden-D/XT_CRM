@@ -29,21 +29,30 @@ export async function saveConsoleToken(tenantId:string,actorId:string,input:Toke
     stage='connect';client=await db.connect()
     stage='transaction';await client.query('BEGIN');transaction=true
     stage='lookup'
-    let existing=input.connectionId?(await client.query('SELECT id,tenant_id,app_key,ali_id,member_id,login_id FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2 FOR UPDATE',[input.connectionId,tenantId])).rows[0]:null
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`console-token-value:${appKey}:${fingerprint}`])
+    let existing=input.connectionId?(await client.query('SELECT id,tenant_id,app_key,ali_id,member_id,login_id,authorization_type FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2 FOR UPDATE',[input.connectionId,tenantId])).rows[0]:null
     if(input.connectionId&&!existing)throw new IntegrationError('NOT_FOUND','店铺连接不存在。',404)
     if(existing&&existing.app_key!==appKey)throw new IntegrationError('APP_MISMATCH','店铺连接属于其他商品应用，请核对应用配置。',409)
-    if(!existing)existing=(await client.query('SELECT id,tenant_id,app_key,ali_id,member_id,login_id FROM integration_1688_connections WHERE app_key=$1 AND token_fingerprint=$2 FOR UPDATE',[appKey,fingerprint])).rows[0]??null
+    if(!existing)existing=(await client.query('SELECT id,tenant_id,app_key,ali_id,member_id,login_id,authorization_type FROM integration_1688_connections WHERE app_key=$1 AND token_fingerprint=$2 FOR UPDATE',[appKey,fingerprint])).rows[0]??null
     if(existing&&existing.tenant_id!==tenantId)throw new IntegrationError('ALREADY_BOUND','此 Token 已保存到其他店铺连接。',409)
     stage='workspace'
     const workspace=await consoleTokenWorkspaceShops(tenantId,client)
-    const aliId=input.aliId??existing?.ali_id??workspace.defaultAliId
+    const aliId=input.aliId??existing?.ali_id??(workspace.data.length===1?workspace.defaultAliId:null)
     if(workspace.restricted&&!aliId)throw new IntegrationError('TOKEN_WORKSPACE_SHOP_REQUIRED','请选择此 Token 所属的工作区店铺。',400)
     if((workspace.restricted||input.aliId)&&!workspace.data.some(shop=>shop.aliId===aliId))throw new IntegrationError('TOKEN_WORKSPACE_SHOP_FORBIDDEN','当前工作区未允许此店铺账号，请选择工作区已授权的店铺。',403)
     if(existing?.ali_id&&input.aliId&&existing.ali_id!==input.aliId)throw new IntegrationError('TOKEN_WORKSPACE_IDENTITY_MISMATCH','不能通过更新 Token 改变原连接的店铺归属，请从对应店铺连接保存。',409)
+    if(existing&&!input.connectionId){
+      if(existing.authorization_type!=='console_token')throw new IntegrationError('TOKEN_CONNECTION_EXISTS','此店铺已有连接，请在原店铺记录中使用“更新 Token”。添加其他店铺请选择不同的所属账号。',409)
+      // A repeated submission of the same credential is read-only: it cannot rename or move the saved shop.
+      const saved=(await client.query(`SELECT ${publicConnectionColumns} FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2`,[existing.id,tenantId])).rows[0]
+      if((input.name&&input.name!==saved.display_name)||saved.status!=='connected')throw new IntegrationError('TOKEN_CONNECTION_EXISTS','此 Token 已有店铺记录，请从原记录更新。添加新店铺需选择不同的所属账号，并填写该店铺自己的 Token。',409)
+      stage='commit';await client.query('COMMIT');transaction=false;return saved
+    }
     if(!existing&&aliId){
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`console-token-shop:${appKey}:${aliId}`])
-      existing=(await client.query('SELECT id,tenant_id,app_key,ali_id,member_id,login_id FROM integration_1688_connections WHERE app_key=$1 AND ali_id=$2 FOR UPDATE',[appKey,aliId])).rows[0]??null
+      existing=(await client.query('SELECT id,tenant_id,app_key,ali_id,member_id,login_id,authorization_type FROM integration_1688_connections WHERE app_key=$1 AND ali_id=$2 FOR UPDATE',[appKey,aliId])).rows[0]??null
       if(existing&&existing.tenant_id!==tenantId)throw new IntegrationError('ALREADY_BOUND','此店铺账号已保存在其他工作区。',409)
+      if(existing)throw new IntegrationError('TOKEN_CONNECTION_EXISTS','此店铺已有连接，新增不会替换它。请从原记录使用“更新 Token”，或选择其他所属店铺。',409)
     }
     const grant:Grant={access_token:input.token,expires_in:0,...(aliId?{aliId}:{}),...(existing?.member_id?{memberId:existing.member_id}:{}),...(existing?.login_id?{resource_owner:existing.login_id}:{})}
     stage='encrypt'
@@ -58,13 +67,9 @@ export async function saveConsoleToken(tenantId:string,actorId:string,input:Toke
     }else{
       const id=randomUUID()
       row=(await client.query(`INSERT INTO integration_1688_connections(id,tenant_id,app_key,ali_id,display_name,token_ciphertext,token_fingerprint,authorization_type,created_by)
-        VALUES($1,$2,$3,$9,$4,$5,$6,'console_token',$7)
-        ON CONFLICT(app_key,token_fingerprint) WHERE token_fingerprint IS NOT NULL DO UPDATE SET
-          token_ciphertext=excluded.token_ciphertext,display_name=coalesce($8,integration_1688_connections.display_name),
-          authorization_type='console_token',access_expires_at=NULL,refresh_expires_at=NULL,last_refreshed_at=NULL,
-          status='connected',member_capability='unknown',last_tested_at=NULL,updated_at=now()
-        WHERE integration_1688_connections.tenant_id=excluded.tenant_id
-        RETURNING ${publicConnectionColumns}`,[id,tenantId,appKey,input.name??`商品店铺 ${id.slice(0,6)}`,ciphertext,fingerprint,actorId,input.name??null,aliId??null])).rows[0]
+        VALUES($1,$2,$3,$8,$4,$5,$6,'console_token',$7)
+        ON CONFLICT(app_key,token_fingerprint) WHERE token_fingerprint IS NOT NULL DO NOTHING
+        RETURNING ${publicConnectionColumns}`,[id,tenantId,appKey,input.name??`商品店铺 ${id.slice(0,6)}`,ciphertext,fingerprint,actorId,aliId??null])).rows[0]
       if(!row)throw new IntegrationError('ALREADY_BOUND','此 Token 已保存到其他店铺连接。',409)
     }
     // Metadata and operation records commit with the secret; audit never contains the secret or its digest.
@@ -89,7 +94,7 @@ export async function saveConsoleToken(tenantId:string,actorId:string,input:Toke
 }
 
 export function consoleTokenFailure(error:unknown){
-  if(error instanceof IntegrationError&&['NOT_CONFIGURED','KEY_MISSING','KEY_INVALID','NOT_FOUND','APP_MISMATCH','ALREADY_BOUND','TOKEN_WORKSPACE_SHOP_REQUIRED','TOKEN_WORKSPACE_SHOP_FORBIDDEN','TOKEN_WORKSPACE_IDENTITY_MISMATCH'].includes(error.code))return error
+  if(error instanceof IntegrationError&&['NOT_CONFIGURED','KEY_MISSING','KEY_INVALID','NOT_FOUND','APP_MISMATCH','ALREADY_BOUND','TOKEN_WORKSPACE_SHOP_REQUIRED','TOKEN_WORKSPACE_SHOP_FORBIDDEN','TOKEN_WORKSPACE_IDENTITY_MISMATCH','TOKEN_CONNECTION_EXISTS'].includes(error.code))return error
   const diagnostic=consoleTokenDiagnostic(error),code=diagnostic.sqlState
   const steps:Record<SaveStep,string>={configuration:'应用配置',connect:'数据库连接',transaction:'开启事务',lookup:'读取连接',workspace:'工作区店铺映射',encrypt:'令牌加密',persist:'保存连接',audit:'写入审计',operation:'写入调用记录',commit:'提交事务',save:'保存'}
   const suffix=`（步骤：${steps[diagnostic.stage]}${code?`，数据库代码：${code}`:diagnostic.systemCode?`，系统代码：${diagnostic.systemCode}`:''}）`

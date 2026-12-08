@@ -293,3 +293,17 @@ export async function rehostToAlbum(ctx: AlbumContext, connectionId: string, alb
   }
   return uploaded
 }
+
+/** User-supplied static shop templates are already prepared as JPEG and are not AI-generated assets. */
+export async function uploadShopTemplatePhoto(ctx:AlbumContext,connectionId:string,name:string,bytes:Uint8Array){
+ const albumId=await ensureAlbum(ctx,connectionId)
+ const {photo,album}=await uploadToAvailableAlbum(ctx,connectionId,albumId,name,bytes)
+ const candidate=photo as {url?:string}
+ if(typeof candidate?.url!=='string')throw new IntegrationError('PHOTO_UPLOAD_UNKNOWN','相册上传未返回图片地址，请先核对店铺相册。',409)
+ const url=publishingImages({image:candidate.url})[0]
+ if(album.rollover_pending){
+  if(!(await reachable(url)))throw new IntegrationError('PHOTO_UNREACHABLE','相册图片暂时不可访问，请稍后核对。',409)
+  await confirmAlbumRollover(ctx,connectionId,album.album_id)
+ }
+ return url
+}

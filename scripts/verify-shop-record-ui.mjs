@@ -17,7 +17,7 @@ try{
  page.on('pageerror',e=>errors.push(e.message))
  await page.route('**/api/**',async route=>{
   const req=route.request(),url=new URL(req.url()),reply=(data,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(data)})
-  if(url.pathname.endsWith('/authorizations/token/shops'))return reply({data:rows.map(r=>({aliId:r.ali_id,label:r.display_name})),defaultAliId:rows[0].ali_id,restricted:true})
+  if(url.pathname.endsWith('/authorizations/token/shops'))return reply({data:rows.map(r=>({aliId:r.ali_id,label:r.display_name,connectionId:r.id})),defaultAliId:rows[0].ali_id,restricted:true})
   if(url.pathname.endsWith('/connections'))return reply({data:rows,configured:true})
   const match=url.pathname.match(/\/connections\/([^/]+)(\/usage|\/disable)?$/)
   if(!match)throw new Error(`Unexpected API ${req.method()} ${url.pathname}`)
@@ -52,7 +52,7 @@ try{
  dialog=page.getByRole('dialog',{name:'商品应用 Token 保存',exact:true})
  await dialog.getByLabel('所属店铺',{exact:true}).waitFor()
  assert.equal(await dialog.getByRole('heading',{name:'商品应用 Token 保存',exact:true}).evaluate(el=>getComputedStyle(el).position),'static')
- assert.ok((await dialog.innerText()).includes('当前工作区已授权的店铺账号'));assert.ok((await dialog.innerText()).includes('管理员先加入'))
+ assert.ok((await dialog.innerText()).includes('当前工作区已授权的店铺账号'));assert.ok((await dialog.innerText()).includes('支持同时保存多个店铺'))
  for(const width of [320,768,1024,1440]){await page.setViewportSize({width,height:1100});await page.screenshot({path:`${output}/token-${width}.png`})}
  await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'})
  await page.getByRole('button',{name:'删除 OEM 定制产品店铺',exact:true}).click()

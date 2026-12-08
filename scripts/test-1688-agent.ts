@@ -9,6 +9,7 @@ let publishCalls=0,visionCalls=0,textCalls=0,risk=false,speculative=false,invali
 let onVision:(()=>Promise<void>)|null=null,lastPublished:any=null
 const schema={global:{systemParam:{catId:101}},data:{title:{fields:{required:true,maxLength:60}},primaryPicture:{fields:{required:true}},catProp:{fields:{dataSource:[{name:'p-1',label:'材质',required:true,dataSource:[{value:1,text:'棉'}]},{name:'p-3',label:'功率',required:false,uiType:'input'}]}},priceRange:{fields:{required:true}},saleProp:{fields:{dataSource:[{name:'p-2',propertyId:2,label:'颜色',required:true,dataSource:[{value:10,text:'红色'}]}]}},skuTable:{fields:{column:[]}}}}
 const response=(body:any)=>new Response(JSON.stringify(body),{status:200})
+let currentSchema:Record<string,any>=schema
 globalThis.fetch=async(input,init)=>{
   const url=String(input)
   if(url==='https://agent-fixture.invalid/compatible-mode/v1/chat/completions'){
@@ -16,6 +17,7 @@ globalThis.fetch=async(input,init)=>{
     if(!body.response_format)return response({model:'qwen3.8-flash',choices:[{message:{content:'OK'},finish_reason:'stop'}]})
     assert.equal(body.response_format.type,'json_object')
     const content=body.messages.at(-1).content
+    if(String(body.messages[0].content).includes('类目属性填写员'))return response({model:'qwen3.8-flash',choices:[{finish_reason:'stop',message:{content:JSON.stringify({fields:[],cannot:[]})}}]})
     let value
     if(Array.isArray(content)){
       visionCalls++;if(onVision)await onVision()
@@ -26,7 +28,7 @@ globalThis.fetch=async(input,init)=>{
     return response({model:'qwen3.8-flash',choices:[{message:{content:JSON.stringify(value)},finish_reason:'stop'}]})
   }
   assert.ok(url.startsWith('https://gw.open.1688.com/openapi/'),'all network calls must be mocked')
-  if(url.includes('alibaba.new.product.getSchema'))return response({result:{success:true,bizData:schema}})
+  if(url.includes('alibaba.new.product.getSchema'))return response({result:{success:true,bizData:currentSchema}})
   if(url.includes('alibaba.new.product.add')){
     publishCalls++;lastPublished=JSON.parse((init?.body as URLSearchParams).get('dataBody')!)
     if(uncertainPublish)throw new Error('fixture transport timeout')
@@ -106,6 +108,7 @@ await db.query("INSERT INTO product_variants(tenant_id,product_id,position,label
   assert.deepEqual(publishingImages({description:{content:'<img src="https://cbu01.alicdn.com/img/a.png?x=1&amp;y=2">'}}),['https://cbu01.alicdn.com/img/a.png?x=1&y=2'])
   const templateDraft=await draft()
   const unitSchema={...templateDraft.platform_schema,data:{...templateDraft.platform_schema.data,cbuUnit:{fields:{label:'计量单位',required:true}}}}
+  currentSchema=unitSchema
   await db.query('UPDATE integration_1688_publish_drafts SET platform_schema=$2 WHERE id=$1',[templateDraft.id,JSON.stringify(unitSchema)])
   assert.equal((await request('PUT','/publish-template',{revision:0,values:{cbuUnit:'件'}})).statusCode,200)
   const templateRun=await run(templateDraft);assert.equal(templateRun.json().data.status,'published',templateRun.body)
@@ -113,6 +116,7 @@ await db.query("INSERT INTO product_variants(tenant_id,product_id,position,label
   // Retry an existing empty draft whose formal SKUs predate dimension recovery.
   const feederDimensions=[{name:'p-2',label:'颜色',required:true,customizable:true},{name:'p-4',label:'规格',required:true,customizable:true}]
   const feederSchema={...schema,data:{...schema.data,saleProp:{fields:{dataSource:feederDimensions}}}}
+  currentSchema=feederSchema
   await db.query('UPDATE integration_1688_publish_drafts SET platform_schema=$2 WHERE id=$1',[emptySkuDraft.id,JSON.stringify(feederSchema)])
   const skuProps=[{name:'颜色',values:[{name:'6L 按键款'},{name:'6L WiFi款-VI365'}]},{name:'规格',values:[{name:'塑料碗'},{name:'不锈钢碗'}]}]
   const source=(await db.query(`INSERT INTO collected_products(tenant_id,source,source_product_id,source_url,title,attributes,sku_props,source_category_id,product_id,collected_by)
@@ -132,6 +136,7 @@ await db.query("INSERT INTO product_variants(tenant_id,product_id,position,label
   const retried=await run(emptySkuDraft)
   assert.equal(retried.json().data.status,'published',retried.body)
   assert.deepEqual(lastPublished.formValues.skuTable.map((row:any)=>[...row.sku_props.map((prop:any)=>prop.text),row.sku_price,row.sku_amountOnSale]),feederSkus.map(sku=>[sku.color,sku.bowl,sku.price,sku.stock]))
+  currentSchema=schema
   const many=await draft()
   const skuUrls=Array.from({length:45},(_,i)=>`https://cbu01.alicdn.com/img/ibank/sku-${i}.png`)
   const main='https://cbu01.alicdn.com/img/fixture.png', detail='https://cbu01.alicdn.com/img/detail-last.png'
@@ -140,6 +145,7 @@ await db.query("INSERT INTO product_variants(tenant_id,product_id,position,label
     images:[main,...skuUrls],skuImageSample:null,
   },'all main and detail pictures are checked, without duplicate SKU requests')
   const manySchema={...schema,data:{...schema.data,saleProp:{fields:{dataSource:[{name:'p-2',label:'颜色',required:true,customizable:true,supportImg:true}]}}}}
+  currentSchema=manySchema
   const manyValues={...many.data_body.formValues,saleProp:{},skuTable:[],description:{content:`<img src="${detail}">`}}
   await db.query('UPDATE integration_1688_publish_drafts SET platform_schema=$2,data_body=$3 WHERE id=$1',[many.id,JSON.stringify(manySchema),JSON.stringify({...many.data_body,formValues:manyValues})])
   await db.query('DELETE FROM product_variants WHERE product_id=$1',[many.product_id])

@@ -1,4 +1,5 @@
 import PurchaseHistoryPanel from './PurchaseHistoryPanel'
+import ListingAttributeReview from './ListingAttributeReview'
 import { useCallback, useEffect, useState } from 'react'
 import { ExternalLink, LoaderCircle, Plus, X } from 'lucide-react'
 import { ApiError, type SessionUser } from './api'
@@ -55,6 +56,7 @@ export default function CatalogDetail({ user, listingId, close, changed, openPla
           {l.skus.length > 0 && <><h4 className="catalog-subtitle">规格（{l.skus.length}）</h4><div className="shop-table-scroll"><table className="shop-table"><thead><tr><th>规格</th><th>价格</th><th>库存</th></tr></thead><tbody>{l.skus.map((s, i) => <tr key={s.spec_id ?? i}><td>{s.attributes.map(a => a.value).join(' / ') || s.spec_id || '—'}</td><td>{s.price != null ? `¥${s.price}` : '—'}</td><td>{s.stock ?? '—'}</td></tr>)}</tbody></table></div></>}
         </section>
         <PurchaseHistoryPanel scope={{kind:'listing',id:listingId}} user={user}/>
+        {can(user,'integration:read')&&<ListingAttributeReview listingId={listingId} editable={can(user,'integration:manage')&&can(user,'integration:publish')} updated={()=>{void load();changed('平台属性已更新并回读确认。')}}/>}
         {detail.product
           ? <ProfileEditor key={detail.product.id} productId={detail.product.id} category={detail.product.category} canEdit={canEdit} setError={setError} onSaved={text => { changed(text); close() }} />
           : <section className="attr-section catalog-start" aria-label="补充资料"><h3>长宽高、重量、箱规和其他资料</h3>

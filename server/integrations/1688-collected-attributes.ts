@@ -1,4 +1,5 @@
 type Json=Record<string,any>
+import {categoryValue,numericAttribute} from '../../shared/1688-category-values.js'
 
 const normalized=(value:unknown)=>String(value??'').trim().toLocaleLowerCase().replace(/[\s/／_-]+/g,'')
 const placeholder=/^(详情可咨询客服|详情咨询客服|请咨询客服|咨询客服|详询|暂无|未知|不详|[-—]+)$/
@@ -11,7 +12,8 @@ const SYNONYMS=[
   ['额定输入功率','额定功率','输入功率','功率'],
   ['外形尺寸','尺寸','产品尺寸','商品尺寸','规格尺寸'],
   ['净重','重量','产品重量','商品重量'],
-  ['主要适用范围','适用范围','适用场景'],
+  ['主要适用范围','适用范围','适用场景','使用场景'],
+  ['适用季节','使用季节'],
   ['电源型式','供电方式','电源方式'],
   ['额定转速','转速'],
   ['电源线长','电源线长度','电源线尺寸'],
@@ -57,7 +59,7 @@ function categoryValues(schema:Json,rows:Json[],attributes:Json){
     const sourceValue=normalizeAttributeUnit(found?.value??'',field.unit)
     if(!sourceValue||placeholder.test(sourceValue)||field.maxLength&&sourceValue.length>field.maxLength)continue
     if(!Array.isArray(field.dataSource)||!field.dataSource.length){
-      if(['input','cbuinput'].includes(field.uiType))result[field.name]=sourceValue
+      if(['input','cbuinput'].includes(field.uiType)||numericAttribute(field)){const checked=categoryValue(field,sourceValue);if(!checked.error)result[field.name]=checked.value}
       continue
     }
     if(field.uiType==='checkbox'){
@@ -75,6 +77,8 @@ function categoryValues(schema:Json,rows:Json[],attributes:Json){
     const fits=(option:Json)=>sourceIds.length===0||sourceIds.includes(String(option.value))
     let matches=field.dataSource.filter((option:Json)=>normalizeAttributeUnit(String(option.text||'').trim(),field.unit)===sourceValue&&fits(option))
     if(!matches.length)matches=field.dataSource.filter((option:Json)=>normalized(normalizeAttributeUnit(String(option.text||''),field.unit))===normalized(sourceValue)&&fits(option))
+    // Option IDs can change while the label stays the same: resolve against the current rule's unique text.
+    if(!matches.length)matches=field.dataSource.filter((option:Json)=>normalized(normalizeAttributeUnit(String(option.text||''),field.unit))===normalized(sourceValue))
     if(matches.length===1)result[field.name]={value:matches[0].value,text:matches[0].text}
     // Customizable fields only: on the same site and attribute, the source listing's value ID is a platform value even
     // when the publishing rules list only the common options; without an ID the seller's own text is used.

@@ -5,12 +5,14 @@ import { startCollectionQueue } from './integrations/1688-collection-queue.js'
 import { startPerformanceSync } from './integrations/1688-performance-sync.js'
 import { startImageWorker } from './integrations/image-workshop.js'
 import { startChatReviewWorker } from './integrations/chat-review.js'
+import {startCategoryRuleChecks} from './integrations/1688-category-rule-worker.js'
 
 const app = await buildApp()
 let stopCollectionQueue:()=>Promise<void>=async()=>{}
 let stopPerformanceSync:()=>Promise<void>=async()=>{}
 let stopImageWorker:()=>Promise<void>=async()=>{}
 let stopChatReviewWorker:()=>Promise<void>=async()=>{}
+let stopCategoryRules:()=>Promise<void>=async()=>{}
 
 async function shutdown(signal: string) {
   app.log.info({ signal }, 'Shutting down')
@@ -18,6 +20,7 @@ async function shutdown(signal: string) {
   await stopPerformanceSync()
   await stopImageWorker()
   await stopChatReviewWorker()
+  await stopCategoryRules()
   await app.close()
   await db.end()
   process.exit(0)
@@ -32,6 +35,7 @@ try {
   stopPerformanceSync=startPerformanceSync(error=>app.log.error({err:error},'1688 performance sync tick failed'))
   stopImageWorker=startImageWorker(error=>app.log.error({err:error},'image worker tick failed'))
   stopChatReviewWorker=startChatReviewWorker(error=>app.log.error({err:error},'chat review tick failed'))
+  stopCategoryRules=startCategoryRuleChecks(error=>app.log.error({err:error},'1688 category rule check failed'))
 } catch (error) {
   app.log.error(error)
   await db.end()

@@ -16,6 +16,7 @@ export async function deleteListingRoutes(app:FastifyInstance){
       if(listing.offer_id!==input.offerId)throw new IntegrationError('DELETE_MISMATCH','商品 ID 不一致，请重新加载。',409)
       if(listing.deletion_state==='deleted'){await client.query('COMMIT');return {data:{deleted:true}}}
       if(listing.deletion_state!=='active')throw new IntegrationError('DELETE_UNKNOWN','删除已提交或结果待核对，请在 1688 回收站核对，勿重复删除。',409)
+      if((await client.query("SELECT id FROM integration_1688_attribute_reviews WHERE listing_id=$1 AND status IN ('analyzing','applying','unknown')",[id])).rowCount)throw new IntegrationError('ATTRIBUTE_REVIEW_BUSY','商品仍有属性扫描或结果待核对的更新，请先核对任务。',409)
       if(new Date(listing.synced_at).getTime()!==new Date(input.syncedAt).getTime())throw new IntegrationError('DELETE_STALE','商品详情已更新，请重新加载后确认。',409)
       await client.query("UPDATE integration_1688_listings SET deletion_state='deleting' WHERE id=$1",[id])
       await client.query("INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,after_data,request_id)VALUES($1,$2,'1688.delete.request','1688_listing',$3,$4,$5)",[tenant,request.authUser.sub,id,JSON.stringify({offerId:listing.offer_id,connectionId:listing.connection_id}),request.id])

@@ -62,7 +62,8 @@ try{
  assert.equal(converted.json().data.display_name,'fixture-owner');assert.equal(converted.json().data.access_expires_at,null)
  // An older local OAuth import must not leave expiry/refresh metadata when this Token is saved again.
  await integration.saveConnection(tenant,actor,{access_token:'legacy-imported-oauth',refresh_token:'legacy-imported-refresh',expires_in:36000,aliId:'9007199254740993123'})
- const savedAgain=await post('legacy-console-token-444444')
+ assert.equal((await post('legacy-console-token-444444')).json().error,'TOKEN_CONNECTION_EXISTS')
+ const savedAgain=await post('legacy-console-token-444444',legacy.id)
  assert.equal(savedAgain.json().data.id,legacy.id);assert.equal(savedAgain.json().data.authorization_type,'console_token');assert.equal(savedAgain.json().data.access_expires_at,null);assert.equal(savedAgain.json().data.refresh_expires_at,null)
  await db.query('UPDATE integration_1688_connections SET app_key=$2 WHERE id=$1',[legacy.id,'other-app'])
  assert.equal((await post('legacy-console-token-555555',legacy.id)).json().error,'APP_MISMATCH')

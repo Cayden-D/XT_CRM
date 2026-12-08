@@ -4,10 +4,11 @@ import { generateQwenText, type LlmMessage } from '../llm/qwen.js'
 import { IntegrationError } from './1688.js'
 import { attributeCategoryDefaults, normalizeAttributeUnit } from './1688-collected-attributes.js'
 import { publishingImages } from './1688-agent.js'
+import {categoryValue,numericAttribute} from '../../shared/1688-category-values.js'
 
 type Json = Record<string, any>
 export type AttributeFacts = { title: string; text: string; attributes: Record<string, string>; category: string | null; ownBrand?: string | null }
-export type FilledAttribute = { name: string; label: string; value: string; evidence: string; reason: string }
+export type FilledAttribute = { name: string; label: string; value: string; evidence: string; reason: string; confidence?:number }
 export type RefusedAttribute = { name: string; label: string; reason: string }
 export type AttributeRepair = { code: string; detail: string | null; diagnosis: string; changed: string[] }
 export type AttributeFillReport = { filled: FilledAttribute[]; refused: RefusedAttribute[]; repairs: AttributeRepair[] }
@@ -25,7 +26,7 @@ const PLACEHOLDER = /^(详情可咨询客服|详情咨询客服|请咨询客服|
 const MIN_CONFIDENCE = 0.6, MIN_IMAGE_MEASURE_CONFIDENCE = 0.8, MAX_OPTIONS_IN_PROMPT = 200, MAX_MULTI_VALUES = 5
 
 const normalized = (value: unknown) => String(value ?? '').trim().toLocaleLowerCase().replace(/[\s/／_-]+/g, '')
-const fieldsOf = (schema: Json): Json[] => schema.data?.catProp?.fields?.dataSource || []
+const fieldsOf = (schema: Json): Json[] => schema.data?.catProp?.fields?.readonly||schema.data?.catProp?.fields?.visible===false?[]:schema.data?.catProp?.fields?.dataSource || []
 const editable = (field: Json) => Boolean(field?.name) && !field.readonly && field.visible !== false
 const hasOptions = (field: Json) => Array.isArray(field.dataSource) && field.dataSource.length > 0
 const isEmpty = (value: unknown) => value == null || value === '' || (Array.isArray(value) && !value.length) || (typeof value === 'object' && !Array.isArray(value) && (value as Json).value == null)
@@ -45,6 +46,9 @@ export function attributeFacts(product: Json, variants: Json[], source: Json | n
   for (const [key, value] of Object.entries(product.specifications || {})) add(key, value)
   for (const [key, value] of Object.entries(source?.attributes || {})) add(key, value)
   for (const row of Array.isArray(source?.source_category_attributes) ? source.source_category_attributes : []) add(row?.attrName, row?.attrValue)
+  // Confirmed CRM facts take precedence over a stale collected snapshot.
+  for (const [key,value] of Object.entries(product.attributes||{})) add(key,value)
+  for (const [key,value] of Object.entries(product.specifications||{})) add(key,value)
   const title = String(source?.title || product.name || '')
   const description = String(product.description || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').slice(0, 1500)
   const variantText = variants.flatMap(v => [v.label, ...Object.values(v.attributes || {})]).filter(v => typeof v === 'string')
@@ -106,11 +110,12 @@ function checked(field: Json, proposal: z.infer<typeof proposalSchema>['fields']
     if (!stated) return { refused: '规格数值在资料和图片中都没有明确依据，AI 不推测' }
   }
   if (!hasOptions(field)) {
-    if (!['input', 'cbuinput', undefined].includes(field.uiType)) return { refused: '暂不支持这种字段类型' }
+    if (!['input', 'cbuinput', undefined].includes(field.uiType)&&!numericAttribute(field)) return { refused: '暂不支持这种字段类型' }
     const text = normalizeAttributeUnit(texts[0], field.unit)
     if (allowEstimate && measured && !/\d/.test(text)) return { refused: '推测的规格数值不符合字段要求' }
     if (PLACEHOLDER.test(text) || /[<>]|https?:/i.test(text) || (field.maxLength && text.length > field.maxLength)) return { refused: '模型给出的文字不符合字段要求' }
-    return { value: text }
+    const result=categoryValue(field,text)
+    return result.error?{refused:result.error}:{value:result.value}
   }
   if (field.uiType === 'checkbox') {
     const limit = Math.min(Number(field.maxItems) || MAX_MULTI_VALUES, MAX_MULTI_VALUES)
@@ -160,6 +165,11 @@ async function patchFields(fields: Json[], system: string, payload: Json, facts:
     out.filled.push({ name: field.name, label, value: shown(rule.value), evidence: 'rule', reason: rule.reason || '' })
   }
   if (!forModel.length) return out
+  // Bound response size: large categories are completed in small batches instead of losing the tail to truncation.
+  if(forModel.length>16){
+    for(let i=0;i<forModel.length;i+=16){const batch=await patchFields(forModel.slice(i,i+16),system,payload,facts,pictures,estimateNames);Object.assign(out.values,batch.values);out.filled.push(...batch.filled);out.refused.push(...batch.refused);out.diagnosis=batch.diagnosis||out.diagnosis;out.title=batch.title??out.title}
+    return out
+  }
   const proposal = await askModel(system + (estimateNames.length ? ESTIMATE_RULES : ''), { ...payload, estimateFields: estimateNames, fields: forModel.map(describe) }, pictures)
   if (!proposal) { out.refused.push(...forModel.map(f => ({ name: f.name, label: String(f.label || f.name), reason: 'AI 返回结果不完整' }))); return out }
   out.diagnosis = proposal.diagnosis.slice(0, 300)
@@ -171,12 +181,12 @@ async function patchFields(fields: Json[], system: string, payload: Json, facts:
     const result = checked(field, answer, facts, estimated)
     if (result.refused) { out.refused.push({ name: field.name, label, reason: result.refused }); continue }
     out.values[field.name] = result.value
-    out.filled.push({ name: field.name, label, value: shown(result.value), evidence: estimated ? 'estimated' : answer.evidence, reason: estimated ? `AI 推测，待人工审核：${answer.reason.slice(0, 180) || '根据品类及相似商品常见规格补填'}` : answer.reason.slice(0, 200) })
+    out.filled.push({ name: field.name, label, value: shown(result.value), evidence: estimated ? 'estimated' : answer.evidence, confidence:answer.confidence, reason: estimated ? `AI 推测，待人工审核：${answer.reason.slice(0, 180) || '根据品类及相似商品常见规格补填'}` : answer.reason.slice(0, 200) })
   }
   return out
 }
 
-/** Fills the required category attributes still empty after the collected data and the grounded pass were applied. */
+/** Complete all editable empty category attributes; optional fields need the same evidence as required ones. */
 export async function fillRequiredAttributes(schema: Json, values: Json, facts: AttributeFacts, pictures: string[]) {
   const catProp = { ...values.catProp }
   const filled: FilledAttribute[] = []
@@ -188,9 +198,9 @@ export async function fillRequiredAttributes(schema: Json, values: Json, facts: 
     catProp[field.name] = sourced[field.name]
     filled.push({ name: field.name, label: String(field.label || field.name), value: shown(sourced[field.name]), evidence: 'attributes', reason: '从已采集属性直接匹配填写' })
   }
-  const fields = fieldsOf(schema).filter(f => editable(f) && isEmpty(catProp[f.name]) && (f.required || (facts.ownBrand && BRAND_FIELD.test(String(f.label || '')))))
+  const fields = fieldsOf(schema).filter(f => editable(f) && isEmpty(catProp[f.name]))
   if (!fields.length) return { values: { ...values, catProp }, filled, refused: [] as RefusedAttribute[] }
-  const system = `你是1688商品类目属性填写员，根据商品标题、已采集属性、类目和图片填写 fields 列出的必填属性。只输出 JSON {"fields":[{"name":"字段name","values":["取值"],"evidence":"title","confidence":0.9,"reason":"依据"}],"cannot":[{"name":"字段name","reason":"缺什么"}]}。${RULES}`
+  const system = `你是1688商品类目属性填写员，根据商品标题、已采集属性、类目和图片填写 fields 列出的必填及选填属性，二者都要逐项检查。只输出 JSON {"fields":[{"name":"字段name","values":["取值"],"evidence":"title","confidence":0.9,"reason":"依据"}],"cannot":[{"name":"字段name","reason":"缺什么"}]}。${RULES}`
   const patch = await patchFields(fields, system, { product: facts }, facts, pictures)
   Object.assign(catProp, patch.values)
   filled.push(...patch.filled)

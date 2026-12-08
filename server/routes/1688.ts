@@ -1,3 +1,5 @@
+import { appendDetailBody, originalDetailBody, detailAppendShop } from '../integrations/shop-detail-append.js'
+import {categoryValue,categoryEmpty} from '../../shared/1688-category-values.js'
 import { tokenAuthorizationRoutes } from './1688-token-authorization.js'
 import type { PoolClient } from 'pg'
 import { deleteListingRoutes } from './1688-delete.js'
@@ -52,6 +54,8 @@ export function validatePublishBody(schema: Json, body: Json): string[] {
     if (key === 'catProp' && Array.isArray(fields.dataSource)) {
       for (const prop of fields.dataSource) {
         const selected = value?.[prop.name]
+        if(prop.readonly||prop.visible===false)continue
+        if(!categoryEmpty(selected)&&(prop.uiType||prop.type||prop.fieldType||prop.dataSource?.length)){const checked=categoryValue(prop,selected);if(checked.error)missing.push(`${prop.label||prop.name}：${checked.error}`)}
         if (prop.required && prop.visible !== false && (selected == null || selected === '' || (Array.isArray(selected) && !selected.length) || (typeof selected === 'object' && !Array.isArray(selected) && selected.value == null))) missing.push(prop.label || prop.name)
       }
     }
@@ -139,6 +143,11 @@ export async function publishDraft(request: Pick<FastifyRequest,'params'|'body'|
     const variantCount=Number((await db.query('SELECT count(*) AS count FROM product_variants WHERE product_id=$1 AND tenant_id=$2',[row.product_id,request.authUser.tenantId])).rows[0].count)
     const skuCount=Array.isArray(row.data_body.formValues?.skuTable)?row.data_body.formValues.skuTable.length:0
     if(variantCount>0&&(saleDimensions(row.platform_schema).length>0||variantCount>1)&&skuCount!==variantCount)throw new IntegrationError('SKU_COVERAGE_MISSING',`正式产品有 ${variantCount} 个 SKU，发布草稿只有 ${skuCount} 个。请在销售规格中映射正式 SKU，并核对各规格库存后再发布。`,400)
+    const original=originalDetailBody(row.data_body)
+    const originalMissing=validatePublishBody(row.platform_schema,original)
+    if(originalMissing.length)throw new IntegrationError('MISSING_FIELDS',`请补全：${originalMissing.join('、')}`,400)
+    const detailAppend=await detailAppendShop(request.authUser.tenantId,row.connection_id)
+    row.data_body=appendDetailBody(original,detailAppend)
     const missing = validatePublishBody(row.platform_schema, row.data_body)
     if (missing.length) throw new IntegrationError('MISSING_FIELDS', `请补全：${missing.join('、')}`, 400)
     const claim = await db.connect()
@@ -146,6 +155,8 @@ export async function publishDraft(request: Pick<FastifyRequest,'params'|'body'|
     try {
       await claim.query('BEGIN')
       await claim.query('SELECT id FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2 FOR UPDATE',[row.connection_id,request.authUser.tenantId])
+      const appendRevision=(await claim.query('SELECT revision FROM shop_detail_append_settings WHERE connection_id=$1',[row.connection_id])).rows[0]?.revision??0
+      if(appendRevision!==detailAppend.revision)throw new IntegrationError('DETAIL_APPEND_CHANGED','详情追加模板已变更，请重新检查后提交。',409)
       if(agent){
         const settings=(await claim.query('SELECT enabled,revision FROM integration_1688_agent_settings WHERE connection_id=$1 AND tenant_id=$2 FOR UPDATE',[row.connection_id,request.authUser.tenantId])).rows[0]
         const job=(await claim.query('SELECT status FROM integration_1688_agent_jobs WHERE id=$1 AND tenant_id=$2 FOR UPDATE',[agent.jobId,request.authUser.tenantId])).rows[0]
@@ -158,7 +169,7 @@ export async function publishDraft(request: Pick<FastifyRequest,'params'|'body'|
       }
       const binding=(await claim.query('SELECT id FROM integration_1688_listings WHERE connection_id=$1 AND product_id=$2 AND tenant_id=$3',[row.connection_id,row.product_id,request.authUser.tenantId])).rows[0]
       if(binding)throw new IntegrationError('PRODUCT_ALREADY_BOUND','该产品已关联平台商品，不能再新建发布。',409)
-      const claimed = await claim.query("UPDATE integration_1688_publish_drafts SET status='submitting',updated_at=now() WHERE id=$1 AND tenant_id=$2 AND revision=$3 AND status IN ('draft','failed') RETURNING id", [id, request.authUser.tenantId, revision])
+      const claimed = await claim.query("UPDATE integration_1688_publish_drafts SET status='submitting',data_body=$4::jsonb,updated_at=now() WHERE id=$1 AND tenant_id=$2 AND revision=$3 AND status IN ('draft','failed') RETURNING id", [id, request.authUser.tenantId, revision,JSON.stringify(row.data_body)])
       if (!claimed.rows.length) throw new IntegrationError('DRAFT_CONFLICT', '草稿已变更或正在提交，不能重复发布。', 409)
       // Charge only modified pictures actually used in this draft; a shortage rolls the claim back.
       chargedTeam = await chargeListing(claim, request.authUser.tenantId, request.authUser.sub, row.product_id, id)
@@ -206,7 +217,8 @@ async function connectionUsage(id: string, tenantId: string,client?:PoolClient) 
       (SELECT count(*) FROM integration_1688_agent_jobs j WHERE j.connection_id=c.id)::int AS agent_jobs,
       ((SELECT count(*) FROM integration_1688_publish_drafts d WHERE d.connection_id=c.id AND d.status IN ('submitting','unknown'))+
        (SELECT count(*) FROM integration_1688_collection_queue_jobs j WHERE j.connection_id=c.id AND j.status IN ('processing','unknown'))+
-       (SELECT count(*) FROM integration_1688_agent_jobs j WHERE j.connection_id=c.id AND j.status IN ('analyzing','publishing','unknown')))::int AS active_jobs
+       (SELECT count(*) FROM integration_1688_agent_jobs j WHERE j.connection_id=c.id AND j.status IN ('analyzing','publishing','unknown'))+
+       (SELECT count(*) FROM integration_1688_attribute_reviews j WHERE j.connection_id=c.id AND j.status IN ('analyzing','applying','unknown')))::int AS active_jobs
     FROM integration_1688_connections c WHERE c.id=$1 AND c.tenant_id=$2`, [id, tenantId])).rows[0]
   if (!row) throw new IntegrationError('NOT_FOUND', '连接不存在。', 404)
   return row as { status: string; display_name: string; active_jobs:number; listings: number; bound: number; published: number; drafts: number; queue_jobs: number; agent_jobs: number }
@@ -287,6 +299,7 @@ export async function integration1688Routes(app: FastifyInstance) {
       const usage=await connectionUsage(id,request.authUser.tenantId,client)
       if(usage.status!=='disabled')throw new IntegrationError('CONNECTION_ACTIVE','请先停用这个店铺连接，再删除。',409)
       if(usage.active_jobs)throw new IntegrationError('CONNECTION_BUSY','店铺仍有执行中或结果待核对的任务，请先等待结束或核对结果后再删除。',409)
+      if((await client.query("SELECT id FROM integration_1688_attribute_reviews WHERE connection_id=$1 AND tenant_id=$2 AND status IN ('analyzing','applying','unknown')",[id,request.authUser.tenantId])).rowCount)throw new IntegrationError('CONNECTION_BUSY','店铺仍有属性扫描或结果待核对的更新，请先核对任务。',409)
       if(usage.published&&!deletePublishedRecords)throw new IntegrationError('CONFIRM_PUBLISHED_DELETE',`这个店铺有 ${usage.published} 条本地发布记录，请在删除窗口确认一并删除。`,409)
       await client.query('DELETE FROM integration_1688_publish_drafts WHERE connection_id=$1 AND tenant_id=$2', [id, request.authUser.tenantId])
       const removed = await client.query('DELETE FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2 AND status=\'disabled\' RETURNING id', [id, request.authUser.tenantId])
@@ -408,7 +421,7 @@ export async function integration1688Routes(app: FastifyInstance) {
     const row = (await db.query('SELECT * FROM integration_1688_publish_drafts WHERE id=$1 AND tenant_id=$2', [id, request.authUser.tenantId])).rows[0]
     if (!row) throw new IntegrationError('NOT_FOUND', '发布草稿不存在。', 404)
     const category_path = await categoryPath(row.connection_id, request.authUser.tenantId, request.authUser.sub, row.cat_id, request.id)
-    return { data: { ...row, category_path }, missing: validatePublishBody(row.platform_schema, row.data_body) }
+    return { data: { ...row, category_path,detailAppendPreview:['draft','failed'].includes(row.status)?await detailAppendShop(request.authUser.tenantId,row.connection_id):null }, missing: validatePublishBody(row.platform_schema, row.data_body) }
   })
   app.patch('/drafts/:id', { preHandler: requirePermission('integration:publish'), bodyLimit: 2_000_000 }, async request => {
     const { id } = idSchema.parse(request.params)

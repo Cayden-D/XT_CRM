@@ -17,7 +17,7 @@ try{
  await page.route('**/api/**',async route=>{
   const req=route.request(),url=new URL(req.url()),purpose=url.pathname.includes('/performance/')?'performance':'product'
   const reply=(data,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(data)})
-  if(url.pathname.endsWith('/authorizations/token/shops')){if(failShopList){failShopList=false;return reply({message:'工作区店铺读取暂时失败。'},503)}return reply({data:[{aliId:'123456789',label:'工作区主店铺'},{aliId:'987654321',label:'工作区其他店铺'}],defaultAliId:'123456789',restricted:true})}
+  if(url.pathname.endsWith('/authorizations/token/shops')){if(failShopList){failShopList=false;return reply({message:'工作区店铺读取暂时失败。'},503)}return reply({data:[{aliId:'123456789',label:'工作区主店铺'},{aliId:'987654321',label:'工作区其他店铺'}].map(s=>({...s,connectionId:rows.product.find(r=>r.ali_id===s.aliId)?.id??null})),defaultAliId:'123456789',restricted:true})}
   if(url.pathname.endsWith('/connections'))return reply({data:rows[purpose],configured})
   if(url.pathname==='/api/integrations/1688/performance/authorizations'){
    writes.push({purpose,method:'webStart'});return reply({data:{authorizationUrl:`${base}?oauth=1&code=fixture&state=fixture`}})
@@ -32,7 +32,7 @@ try{
    assert.equal(req.method(),'POST');assert.ok(!url.search);const data=req.postDataJSON();writes.push({purpose,...data})
    if(fail){fail=false;return reply({error:'TOKEN_SAVE_FAILED',message:'Token 保存失败，请稍后重试。',details:{requestId:'fixture-token-diagnostic',stage:'save',code:'TOKEN_SAVE_FAILED'}},400)}
    const row={id:data.connectionId??randomUUID(),display_name:data.name??`${purpose==='product'?'商品':'绩效'}测试店铺`,member_id:'fixture',ali_id:data.aliId??'123456789',login_id:'fixture',authorization_type:'console_token',status:'connected',account_role:'main',access_expires_at:null,refresh_expires_at:null}
-   rows[purpose]=[row];return reply({data:row},201)
+   rows[purpose]=data.connectionId?rows[purpose].map(r=>r.id===data.connectionId?row:r):[...rows[purpose],row];return reply({data:row},201)
   }
   if(url.pathname==='/api/integrations/1688/connections/nope')return reply({data:[]})
   throw new Error(`Unexpected API ${req.method()} ${url.pathname}`)
@@ -47,7 +47,7 @@ try{
  let dialog=page.getByRole('dialog',{name:'商品应用 Token 保存',exact:true})
  const token=dialog.getByLabel('已授权 Token',{exact:true})
  await token.waitFor();assert.equal(await token.getAttribute('type'),'password')
- await dialog.getByLabel('所属店铺',{exact:true}).waitFor();assert.equal(await dialog.getByLabel('所属店铺',{exact:true}).inputValue(),'123456789')
+ await dialog.getByLabel('所属店铺',{exact:true}).waitFor();assert.equal(await dialog.getByLabel('所属店铺',{exact:true}).inputValue(),'')
  await dialog.getByLabel('所属店铺',{exact:true}).selectOption('987654321')
  await token.fill('console-ui-secret-fixture-11111')
  await dialog.getByLabel('店铺名称（可选）',{exact:true}).fill('商品测试店铺')
@@ -77,6 +77,26 @@ try{
  await dialog.getByRole('button',{name:'更新 Token',exact:true}).click();await dialog.waitFor({state:'hidden'})
  assert.equal(writes.at(-1).connectionId,rows.product[0].id);assert.equal(writes.at(-1).aliId,'987654321')
  assert.equal(await page.getByRole('button',{name:/^刷新 .* 令牌$/}).count(),0,'product connections only offer Token updates')
+ // Adding a second shop starts blank and cannot select the already connected shop.
+ const originalId=rows.product[0].id
+ await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).click()
+ dialog=page.getByRole('dialog',{name:'商品应用 Token 保存',exact:true})
+ await dialog.getByLabel('所属店铺',{exact:true}).waitFor()
+ assert.equal(await dialog.getByLabel('所属店铺',{exact:true}).inputValue(),'')
+ await page.waitForFunction(()=>document.querySelector('option[value="987654321"]')?.disabled===true)
+ assert.equal(await dialog.getByRole('button',{name:'保存 Token',exact:true}).isDisabled(),true)
+ for(const width of [320,768,1024,1440]){await page.setViewportSize({width,height:1000});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);await page.screenshot({path:`${output}/add-second-${width}.png`})}
+ await dialog.getByLabel('所属店铺',{exact:true}).selectOption('123456789')
+ await dialog.getByLabel('店铺名称（可选）',{exact:true}).fill('第二商品店铺')
+ await dialog.getByLabel('已授权 Token',{exact:true}).fill('console-ui-second-shop-fixture')
+ await dialog.getByRole('button',{name:'保存 Token',exact:true}).click();await dialog.waitFor({state:'hidden'})
+ await page.getByText('第二商品店铺',{exact:true}).waitFor();assert.equal(rows.product.length,2);assert.equal(rows.product[0].id,originalId)
+ await page.getByText('商品测试店铺',{exact:true}).waitFor()
+ await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).click()
+ dialog=page.getByRole('dialog',{name:'商品应用 Token 保存',exact:true})
+ await dialog.getByText(/当前工作区的店铺账号均已保存/).waitFor()
+ assert.equal(await dialog.locator('option:disabled').count(),2)
+ await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'})
  failShopList=true
  await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).click()
  const loadFailure=page.getByRole('dialog',{name:'商品应用 Token 保存',exact:true})
@@ -116,5 +136,5 @@ try{
  configured=false;await page.goto(base);await page.getByText('商品测试店铺',{exact:true}).waitFor()
  assert.equal(await page.getByRole('button',{name:'商品应用 Token 保存',exact:true}).isDisabled(),true)
  assert.deepEqual(errors,[])
- console.log(JSON.stringify({productTokenOnly:'ok',performanceWebOnly:'ok',legacyConversion:'ok',callbackIsolation:'ok',purposeIsolation:'ok',updateConnection:'ok',maskedToken:'ok',noPrefill:'ok',retryError:'ok',keyboard:'ok',noBrowserPersistence:'ok',readonly:'ok',missingConfig:'ok',responsive:'320/768/1024/1440',screenshots:output,livePlatformCalls:0}))
+ console.log(JSON.stringify({productTokenOnly:'ok',multipleShopsCoexist:'ok',noImplicitDefault:'ok',boundChoicesDisabled:'ok',performanceWebOnly:'ok',legacyConversion:'ok',callbackIsolation:'ok',purposeIsolation:'ok',updateConnection:'ok',maskedToken:'ok',noPrefill:'ok',retryError:'ok',keyboard:'ok',noBrowserPersistence:'ok',readonly:'ok',missingConfig:'ok',responsive:'320/768/1024/1440',screenshots:output,livePlatformCalls:0}))
 }finally{await browser?.close();await Promise.all(paths.map(path=>rm(path,{force:true})))}

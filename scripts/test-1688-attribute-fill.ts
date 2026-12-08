@@ -12,6 +12,7 @@ const good: Answer[] = [
   { name: 'p-place', values: ['风口香水'], evidence: 'image', confidence: 0.8, reason: '主图可见出风口夹' },
   { name: 'p-func', values: ['芳香', '除异味', '不存在的功能'], evidence: 'inferred', confidence: 0.8, reason: '香薰用途' },
   { name: 'p-volt', values: ['12V'], evidence: 'title', confidence: 0.9, reason: '标题写明 12V' },
+  { name: 'p-keep', values: ['红色'], evidence: 'image', confidence: 0.9, reason: '图片可见颜色' },
 ]
 const schema = (extra: object[] = []) => ({ global: { systemParam: { catId: 101 } }, data: { title: { fields: { required: true, maxLength: 60 } }, primaryPicture: { fields: { required: true } }, catProp: { fields: { dataSource: [
   { name: 'p-brand', label: '品牌', required: true, uiType: 'input', customizable: true },
@@ -63,7 +64,7 @@ try {
 
   // Each kind of field gets the treatment meant for it.
   const first = await fields()
-  assert.deepEqual(fillerFields.at(-1), ['香型', '摆放方式', '功能', '额定电压'], 'brand and declarations never go through the model')
+  assert.deepEqual(fillerFields.at(-1), ['香型', '摆放方式', '功能', '额定电压', '颜色分类'], 'optional fields are inspected too; brands and declarations remain rule-based')
   assert.equal(first.values.catProp['p-brand'], '无品牌')
   assert.deepEqual(first.values.catProp['p-patent'], { value: 32, text: '否' })
   assert.deepEqual(first.values.catProp['p-scent'], { value: 2, text: '海洋' })
@@ -107,6 +108,14 @@ try {
   assert.equal(retried.refused.length, 0, 'retry clears earlier missing reasons')
   assert.equal(fillerFields.length - beforeRetry, 2, 'only one missing-field retry')
   answers = good
+
+  // Large categories must not lose optional fields at the end of a truncated single response.
+  const manyFields=Array.from({length:35},(_,i)=>({name:`optional-${i}`,label:`用途 ${i}`,required:false,uiType:'select',dataSource:[{value:1,text:'室内'}]}))
+  answers=manyFields.map(f=>({name:f.name,values:['室内'],evidence:'inferred',confidence:0.9,reason:'室内使用'}))
+  const batchStart=fillerFields.length
+  const batched=await fillRequiredAttributes({data:{catProp:{fields:{dataSource:manyFields}}}},{catProp:{}},facts,[])
+  assert.equal(batched.filled.length,35);assert.equal(fillerFields.length-batchStart,3,'at most sixteen fields per model request')
+  answers=good
 
   // Estimation is a separate bounded fallback: it accepts ungrounded measurements,
   // keeps existing values, and never sends credentials or optional attributes to the model.
@@ -156,11 +165,26 @@ try {
   const clean = await run(await draft())
   assert.equal(clean.status, 'published', clean.message)
   assert.equal(publishCalls, 1)
-  assert.match(clean.message, /AI 代填 6 项/)
-  assert.equal(clean.report.ai.filled.length, 6)
+  assert.match(clean.message, /AI 代填 7 项/)
+  assert.equal(clean.report.ai.filled.length, 7)
   assert.deepEqual(published.formValues.catProp['p-func'], [{ value: 21, text: '芳香' }, { value: 22, text: '除异味' }])
   assert.equal((await db.query('SELECT data_body FROM integration_1688_publish_drafts WHERE status=$1 ORDER BY updated_at DESC LIMIT 1', ['published'])).rows[0].data_body.formValues.skuTable[0].sku_price, 15, 'prices are not the AI’s to touch')
   assert.equal(published.formValues.skuTable[0].sku_price, 15)
+
+  // An existing draft gets current rules before AI runs: new optional fields and changed value IDs are handled.
+  const staleDraft=await draft(),newSchema=schema([{name:'p-new',label:'使用场景',required:false,uiType:'select',dataSource:[{value:90,text:'室内'}]}])
+  ;(newSchema.data.catProp.fields.dataSource.find((f:any)=>f.name==='p-scent') as any).dataSource=[{value:20,text:'海洋'},{value:30,text:'其它'}]
+  await db.query("UPDATE integration_1688_publish_drafts SET data_body=jsonb_set(data_body,'{formValues,catProp}',$2::jsonb) WHERE id=$1",[staleDraft.id,JSON.stringify({'p-scent':{value:2,text:'海洋'}})])
+  currentSchema=newSchema;answers=[...good,{name:'p-new',values:['室内'],evidence:'inferred',confidence:0.9,reason:'商品适用于室内'}]
+  const refreshed=await run(staleDraft);assert.equal(refreshed.status,'published',refreshed.message)
+  assert.deepEqual(published.formValues.catProp['p-scent'],{value:20,text:'海洋'});assert.deepEqual(published.formValues.catProp['p-new'],{value:90,text:'室内'})
+  assert.ok(refreshed.report.rules.added.includes('使用场景'));assert.ok(refreshed.report.rules.remapped.includes('香型'))
+  assert.equal((await db.query('SELECT platform_schema FROM integration_1688_publish_drafts WHERE id=$1',[staleDraft.id])).rows[0].platform_schema.data.catProp.fields.dataSource.find((f:any)=>f.name==='p-scent').dataSource[0].value,20)
+  currentSchema=schema();answers=good
+  const badRuleDraft=await draft(),beforeBadRule=publishCalls
+  currentSchema={global:{systemParam:{catId:'101'}},data:{}}
+  const ruleFailure=await run(badRuleDraft);assert.equal(ruleFailure.status,'blocked');assert.equal(publishCalls,beforeBadRule,'failure to read current rules must never fall back to publishing stale rules')
+  currentSchema=schema()
 
   // End to end: a collected product from a different category supplies voltage,
   // even though the model does not answer that field at all.
@@ -269,7 +293,7 @@ try {
   assert.equal(await runClaimedCollectionQueueJob(jobId, workerId), true)
   const finished = (await request('GET', '/agent/queue')).json().data.jobs.find((j: any) => j.id === jobId)
   assert.equal(finished.status, 'published', finished.message); assert.equal(publishCalls, 1)
-  assert.equal(finished.ai_fill.filled.length, 6, 'the queue shows what AI wrote')
+  assert.equal(finished.ai_fill.filled.length, 7, 'the queue shows required and optional attributes AI wrote')
 
   // Running AI directly from a previously blocked draft must synchronize its queue too.
   const directDraft = await draft()

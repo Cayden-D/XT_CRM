@@ -266,6 +266,8 @@ try {
   assert.deepEqual(order, ['suite_hero', 'suite_selling', 'suite_scene', 'suite_spec', 'suite_white'])
   assert.equal(source.gallery_images.length, 5)
   assert.deepEqual(source.detail_images, [6, 7, 8].map(n => `https://cbu01.alicdn.com/img/ibank/album-${n}.jpg`))
+  await db.query('INSERT INTO shop_detail_append_settings(connection_id,enabled,updated_by)VALUES($1,true,$2)',[connection.id,actor])
+  await db.query("INSERT INTO shop_detail_append_images(connection_id,name,photo_url,width,height,position,created_by)VALUES($1,'公司介绍',$2,790,1800,0,$3)",[connection.id,cdn('static-company-tail'),actor])
   state = await run(sourceId)
   assert.equal(state.status, 'published', state.message)
   const body = JSON.stringify(published)
@@ -283,7 +285,8 @@ try {
   assert.deepEqual(state.report.skuPictures, { uploaded: 1, failed: 0 })
   assert.equal(visionCalls, before, 'nothing was screened: originals, generated pictures and the final check all skipped')
   assert.equal(state.report.imagesUnchecked, true)
-  // Eight modified main/detail pictures cost 16; the unchanged SKU picture is only rehosted.
+  // Eight modified main/detail pictures cost 16; neither a rehosted SKU nor a static shop template is charged.
+  assert.ok(published.formValues.description.detailList[0].content.includes('static-company-tail.jpg'))
   assert.equal((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1', [actor])).rows[0].credits, 984)
   assert.deepEqual((await db.query("SELECT reason,delta FROM team_credit_ledger WHERE owner_user_id=$1", [actor])).rows, [{ reason: 'publish', delta: -16 }])
   // The collected ladder is the quantity quote (three tiers at most); the platform's description structure is kept.

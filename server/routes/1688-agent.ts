@@ -14,6 +14,7 @@ import { loadReviewedVariants } from '../integrations/1688-collected-skus.js'
 import { defaultBrand, otherShopBrandNames, ownBrandNames } from '../integrations/brands.js'
 import { attributeFacts, attributePictures, BRAND_FIELD, fillRequiredAttributes, estimateMissingRequiredAttributes, isAttributeRejection, repairRejectedAttributes, type AttributeFillReport } from '../integrations/1688-attribute-fill.js'
 import { validatePublishBody } from './1688.js'
+import {refreshAgentCategoryRules} from '../integrations/1688-category-rules.js'
 
 type Publisher=(request:Pick<FastifyRequest,'params'|'body'|'authUser'|'id'>,agent?:{jobId:string;settingsRevision:number;queue?:{id:string;workerId:string}})=>Promise<unknown>
 const idSchema=z.object({id:z.string().uuid()})
@@ -77,7 +78,7 @@ export async function runAgentDraft(request:Pick<FastifyRequest,'params'|'body'|
 async function agentDraft(request:Pick<FastifyRequest,'params'|'body'|'authUser'|'id'>,publish:Publisher,queue?:{id:string;workerId:string;skipImageCheck?:boolean}){
     const {id}=idSchema.parse(request.params),{revision}=z.object({revision:z.number().int().positive()}).parse(request.body)
     const tenant=request.authUser.tenantId
-    const draft=(await db.query('SELECT * FROM integration_1688_publish_drafts WHERE id=$1 AND tenant_id=$2',[id,tenant])).rows[0]
+    let draft=(await db.query('SELECT * FROM integration_1688_publish_drafts WHERE id=$1 AND tenant_id=$2',[id,tenant])).rows[0]
     if(!draft)throw new IntegrationError('NOT_FOUND','发布草稿不存在。',404)
     if(draft.revision!==revision||!['draft','failed'].includes(draft.status))throw new IntegrationError('DRAFT_CONFLICT','草稿已变化或不能发布。',409)
     const settings=(await db.query('SELECT * FROM integration_1688_agent_settings WHERE connection_id=$1 AND tenant_id=$2',[draft.connection_id,tenant])).rows[0]
@@ -89,6 +90,8 @@ async function agentDraft(request:Pick<FastifyRequest,'params'|'body'|'authUser'
     try{job=(await db.query("INSERT INTO integration_1688_agent_jobs(tenant_id,connection_id,draft_id,actor_id,settings_revision,draft_revision,status)VALUES($1,$2,$3,$4,$5,$6,'analyzing')RETURNING *",[tenant,draft.connection_id,id,request.authUser.sub,settings.revision,revision])).rows[0]}catch(error){if((error as {code?:string}).code==='23505')throw new IntegrationError('AGENT_BUSY','已有 Agent 任务，请查看任务或发布核对结果，不要重复提交。',409);throw error}
     let report:Record<string,unknown>={model:currentTextModel(),imageRepairAvailable:true}
     try{
+      const refreshed=await refreshAgentCategoryRules(draft,tenant,request.authUser.sub,request.id)
+      draft=refreshed.draft;report={...report,rules:refreshed.report}
       const source=(await db.query('SELECT * FROM collected_products WHERE tenant_id=$1 AND product_id=$2 ORDER BY updated_at DESC LIMIT 1',[tenant,product.id])).rows[0]||null
       const defaults=collectedCategoryDefaults(draft.platform_schema,source),ownBrand=await defaultBrand(tenant,draft.connection_id)
       const ownNames=await ownBrandNames(tenant,draft.connection_id)
@@ -137,7 +140,7 @@ async function agentDraft(request:Pick<FastifyRequest,'params'|'body'|'authUser'
         throw new IntegrationError('AGENT_MISSING_FIELDS',`发布规则未通过：${missing.join('、')}${why.length?`。AI 未填写：${why.join('；')}`:''}`,400)
       }
       requireComplete()
-      let currentRevision=revision
+      let currentRevision=draft.revision
       for(let repairs=0;;repairs++){
         // CAS keeps an image inspection tied to the exact body that will be published.
         const updated=(await db.query("UPDATE integration_1688_publish_drafts SET data_body=jsonb_set(data_body,'{formValues}',$4::jsonb),revision=revision+1,updated_at=now() WHERE id=$1 AND tenant_id=$2 AND revision=$3 AND status IN ('draft','failed') RETURNING revision",[id,tenant,currentRevision,JSON.stringify(formValues)])).rows[0]
