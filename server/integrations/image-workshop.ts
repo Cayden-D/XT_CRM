@@ -1,4 +1,5 @@
 import { verifySkuRestyle } from './sku-image-restyle.js'
+import { isGviewProductImage } from '../../shared/1688-image-host.js'
 import { randomUUID } from 'node:crypto'
 import sharp from 'sharp'
 import { config } from '../config.js'
@@ -132,7 +133,7 @@ export function sourceUrl(raw: string) {
   let url: URL
   try { url = new URL(raw.startsWith('//') ? `https:${raw}` : raw) } catch { throw new IntegrationError('IMAGE_SOURCE', '图片地址无效。', 400) }
   if (url.protocol === 'http:') url.protocol = 'https:'
-  const host = /^cbu\d+\.alicdn\.com$/.test(url.hostname) || ['img.alicdn.com', 'gw.alicdn.com', 'sc04.alicdn.com', 's.alicdn.com'].includes(url.hostname)
+  const host = /^cbu\d+\.alicdn\.com$/.test(url.hostname) || ['img.alicdn.com', 'gw.alicdn.com', 'sc04.alicdn.com', 's.alicdn.com'].includes(url.hostname) || isGviewProductImage(url)
   if (url.protocol !== 'https:' || !host || url.username || url.password || url.port) throw new IntegrationError('IMAGE_SOURCE', `只能使用阿里商品图片或已上传的图片（被拦截：${url.hostname}）。`, 400)
   return url.href
 }

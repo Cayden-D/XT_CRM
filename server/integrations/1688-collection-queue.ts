@@ -13,7 +13,7 @@ import { DETAIL_TYPES, LISTING_MAIN_TYPES, SUITE_COPY_VERSION, heroCopy, product
 import { defaultBrand } from './brands.js'
 import { heroDesignForShop } from './shop-hero-templates.js'
 import { CUSTOM_HERO_FRAME } from './hero-reference-frame.js'
-import { ensureAlbum, ensurePhoto, rehostToAlbum, retryableUpload } from './image-album.js'
+import { ensureAlbum, ensurePhoto, rehostToAlbum, retryableUpload, resumeMissingAlbumJobs } from './image-album.js'
 import { apimartConfigured } from '../llm/apimart-image.js'
 
 // With AI image processing on, every listing gets new pictures: five main pictures and three detail pictures are generated
@@ -219,7 +219,16 @@ async function generateListingImages(job:QueueJob,source:Json,variants:Json[],ac
   const ctx={tenantId:job.tenant_id,actorId:actor.id,requestId:job.id}
   let album:string
   try{album=await ensureAlbum(ctx,job.connection_id)}
-  catch(error){return {kind:'block',message:`AI 新图已生成，但没能确定店铺相册：${(error instanceof Error?error.message:'相册接口调用失败').replace(/[。.]+$/,'')}。可在「图片」里手动上传一张图到店铺相册后重新入队。`}}
+  catch(error){
+    const reason=(error instanceof Error?error.message:'相册接口调用失败').replace(/[。.]+$/,'')
+    const rounds=Number(state.uploadRounds||0)+1
+    state.uploadRounds=rounds
+    if(retryableUpload(error)&&rounds<MAX_UPLOAD_ROUNDS)return {kind:'wait',message:`AI 新图已生成，店铺相册初始化暂未完成：${reason}。稍后自动重试第 ${rounds+1} 轮。`}
+    if(error instanceof IntegrationError)state.albumErrorCode=error.code
+    const recovery=retryableUpload(error)||(error instanceof IntegrationError&&error.code==='ISP_ERROR')
+      ?'相册恢复可用后将自动续传，也可核对后重新入队。':'请核对店铺连接及相册接口权限后重新入队。'
+    return {kind:'block',message:`AI 新图已生成，但没能确定店铺相册：${reason}。${recovery}`}
+  }
   const urls:string[]=[]
   // An upload that is not confirmed is tried again (and read back) here; if a round still fails, the job waits and comes
   // back, keeping the pictures already in the album, up to MAX_UPLOAD_ROUNDS rounds.
@@ -232,7 +241,10 @@ async function generateListingImages(job:QueueJob,source:Json,variants:Json[],ac
     }
     const rounds=Number(state.uploadRounds||0)+1
     state.uploadRounds=rounds
-    if(rounds>=MAX_UPLOAD_ROUNDS)return {kind:'block',message:`AI 新图上传店铺相册 ${rounds} 轮仍未成功（已上传 ${urls.length}/${ordered.length} 张）：${reason}。请稍后重新入队。`}
+    if(rounds>=MAX_UPLOAD_ROUNDS){
+      if(error instanceof IntegrationError&&error.code==='11')state.albumErrorCode=error.code
+      return {kind:'block',message:`AI 新图上传店铺相册 ${rounds} 轮仍未成功（已上传 ${urls.length}/${ordered.length} 张）：${reason}。请稍后重新入队。`}
+    }
     return {kind:'wait',message:`有图片上传店铺相册未确认（已上传 ${urls.length}/${ordered.length} 张）：${reason}。稍后自动重试第 ${rounds+1} 轮并继续上架。`}
   }
   const mains=urls.slice(0,LISTING_MAIN_TYPES.length),details=urls.slice(LISTING_MAIN_TYPES.length,GENERATED.length)
@@ -276,7 +288,7 @@ async function processJob(job:QueueJob){
   let report:Json
   let variantImage=(url:string|null)=>url
   if((auto||previous.imageBatch||previous.resumeAlbumUpload)&&!previous.generatedImages){
-    const state:Json={sourceTitle:source.title,sourceCategoryId:source.source_category_id,imageBatch:previous.imageBatch,resumeAlbumUpload:previous.resumeAlbumUpload,uploadRounds:previous.uploadRounds,storageRevivals:previous.storageRevivals,imageWaitSince:previous.imageWaitSince||new Date().toISOString()}
+    const state:Json={sourceTitle:source.title,sourceCategoryId:source.source_category_id,imageBatch:previous.imageBatch,resumeAlbumUpload:previous.resumeAlbumUpload,autoResumes:previous.autoResumes,gviewHostRecovery:previous.gviewHostRecovery,uploadRounds:previous.uploadRounds,storageRevivals:previous.storageRevivals,imageWaitSince:previous.imageWaitSince||new Date().toISOString()}
     if(Date.now()-Date.parse(state.imageWaitSince)>IMAGE_WAIT_MS){await finish(job,'blocked',`AI 生图等待超时（${IMAGE_WAIT_MS/60_000} 分钟），请在采集商品的「商品图片」里查看后重新入队。`,state);return}
     const step=await generateListingImages(job,source,variants,actor,auto,state)
     if(step.kind==='block'){await finish(job,'blocked',step.message,state);return}
@@ -406,6 +418,20 @@ export async function recoverCollectionQueue(tenantId?:string){
  * MAX_AUTO_RESUMES times per job. The job then checks everything again as usual before listing.
  */
 export async function resumeImageBlockedJobs(tenantId?:string){
+  const albumResumed=await resumeMissingAlbumJobs(tenantId)
+  // Retry this precise former host-policy rejection once. All URLs are still validated by the normal pipeline.
+  const hostResumed=(await db.query(`WITH resumed AS (
+    UPDATE integration_1688_collection_queue_jobs j SET status='queued',attempts=0,available_at=now(),source_updated_at=p.updated_at,
+      message='阿里详情图片域名规则已更新，重新核对后继续上架。',worker_id=NULL,lease_until=NULL,updated_at=now(),
+      report=(j.report-'imageWaitSince'-'uploadRounds')||'{"gviewHostRecovery":true}'::jsonb
+    FROM collected_products p,collection_listing_shops shop
+    WHERE p.id=j.collected_product_id AND p.tenant_id=j.tenant_id AND p.product_id IS NULL
+      AND shop.connection_id=j.connection_id AND shop.tenant_id=j.tenant_id
+      AND ($1::uuid IS NULL OR j.tenant_id=$1) AND j.status IN ('blocked','failed') AND j.phase='screening'
+      AND j.product_id IS NULL AND j.draft_id IS NULL AND coalesce(j.report->>'gviewHostRecovery','false')<>'true'
+      AND j.message='自动检测仅接受阿里商品图片地址，被拦截的域名：gview.alicdn.com。请先上传到店铺相册。'
+    RETURNING j.collected_product_id
+  ) UPDATE collected_products p SET processing_status='ai_processing' FROM resumed r WHERE p.id=r.collected_product_id RETURNING p.id`,[tenantId??null])).rows.length
   const rows=(await db.query(`UPDATE integration_1688_collection_queue_jobs j SET status='queued',phase='screening',attempts=0,available_at=now(),source_updated_at=p.updated_at,
       message='AI 图片已处理完，自动核对后继续上架。',worker_id=NULL,lease_until=NULL,updated_at=now(),
       report=(j.report-'imageWaitSince'-'uploadRounds'-'storageRevivals')||jsonb_build_object('autoResumes',coalesce((j.report->>'autoResumes')::int,0)+1)
@@ -422,7 +448,7 @@ export async function resumeImageBlockedJobs(tenantId?:string){
           AND (a.error LIKE '图片保存到 OSS 失败%' OR a.error LIKE '无法读取已保存的图片%' OR a.error LIKE '生成图片下载失败%' OR a.error LIKE 'SKU 图一致性校验暂未完成%')))
     RETURNING j.collected_product_id`,[tenantId??null,MAX_AUTO_RESUMES])).rows
   if(rows.length)await db.query("UPDATE collected_products SET processing_status='ai_processing' WHERE id=ANY($1::uuid[])",[rows.map(r=>r.collected_product_id)])
-  return rows.length
+  return rows.length+albumResumed+hostResumed
 }
 
 export function startCollectionQueue(onError:(error:unknown)=>void=()=>{}){

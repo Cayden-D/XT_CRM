@@ -1,4 +1,5 @@
 import { titleLength, titleLimit, truncateTitle } from '../../shared/1688-title.js'
+import { isGviewProductImage } from '../../shared/1688-image-host.js'
 import { Parser } from 'htmlparser2'
 import { z } from 'zod'
 import { generateQwenText } from '../llm/qwen.js'
@@ -10,7 +11,7 @@ function collectPublishingImages(values:Json):string[]{
   const images=new Set<string>()
   const add=(raw:string)=>{
     const url=new URL(raw.startsWith('img/')?`https://cbu01.alicdn.com/${raw}`:raw)
-    const allowedHost=/^cbu\d+\.alicdn\.com$/.test(url.hostname)||url.hostname==='img.alicdn.com'&&url.pathname.startsWith('/imgextra/')
+    const allowedHost=/^cbu\d+\.alicdn\.com$/.test(url.hostname)||url.hostname==='img.alicdn.com'&&url.pathname.startsWith('/imgextra/')||isGviewProductImage(url)
     if(url.protocol!=='https:'||!allowedHost||url.username||url.password||url.port)throw new IntegrationError('AGENT_IMAGE_HOST',`自动检测仅接受阿里商品图片地址，被拦截的域名：${url.hostname}。请先上传到店铺相册。`,400)
     images.add(url.href)
   }

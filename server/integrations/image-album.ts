@@ -14,8 +14,9 @@ const MAX_MAIN = 10
 export const UPLOAD_ATTEMPTS = 3
 const UPLOAD_RETRY_MS = Number(process.env.ALBUM_UPLOAD_RETRY_MS ?? 3000)
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
-/** Failures where the picture may still arrive on a later try (unconfirmed, network, rate limit). */
-export const retryableUpload = (error: unknown) => error instanceof IntegrationError && (['36', 'PHOTO_UPLOAD_UNKNOWN', 'PHOTO_UPLOADING', 'PHOTO_UNREACHABLE', 'NETWORK_ERROR', 'INVALID_RESPONSE', 'PARTIAL_FAILURE'].includes(error.code) || error.code.startsWith('gw.Qos'))
+/** A newly created album can temporarily return 11 before the upload service sees it. */
+export const retryableUpload = (error: unknown) => error instanceof IntegrationError && (['11', '36', 'ALBUM_UNKNOWN', 'PHOTO_UPLOAD_UNKNOWN', 'PHOTO_UPLOADING', 'PHOTO_UNREACHABLE', 'NETWORK_ERROR', 'INVALID_RESPONSE', 'PARTIAL_FAILURE'].includes(error.code) || error.code.startsWith('gw.Qos'))
+const ALBUM_READY_GRACE_MS = 60_000
 
 /** Checks that the album address really serves the picture (CDN copies can lag a moment behind the upload). */
 async function reachable(url: string) {
@@ -168,10 +169,10 @@ export async function withAlbumLock<T>(connectionId: string, action: (client: Po
   } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
 }
 
-type ChosenAlbum = { album_id: string; rollover_pending: boolean }
+type ChosenAlbum = { album_id: string; rollover_pending: boolean; updated_at?: Date }
 
 async function chosenAlbum(client: PoolClient | typeof db, ctx: AlbumContext, connectionId: string): Promise<ChosenAlbum | undefined> {
-  return (await client.query<ChosenAlbum>('SELECT album_id,rollover_pending FROM integration_1688_album_settings WHERE connection_id=$1 AND tenant_id=$2', [connectionId, ctx.tenantId])).rows[0]
+  return (await client.query<ChosenAlbum>('SELECT album_id,rollover_pending,updated_at FROM integration_1688_album_settings WHERE connection_id=$1 AND tenant_id=$2', [connectionId, ctx.tenantId])).rows[0]
 }
 
 export async function saveChosenAlbum(client: PoolClient, ctx: AlbumContext, connectionId: string, albumId: string, rolloverPending = false) {
@@ -179,7 +180,7 @@ export async function saveChosenAlbum(client: PoolClient, ctx: AlbumContext, con
     VALUES($1,$2,$3,$4,$5)
     ON CONFLICT(connection_id) DO UPDATE SET album_id=excluded.album_id,updated_by=excluded.updated_by,updated_at=now(),
       rollover_pending=excluded.rollover_pending OR (current.album_id=excluded.album_id AND current.rollover_pending)
-    RETURNING album_id,rollover_pending`, [connectionId, ctx.tenantId, albumId, ctx.actorId, rolloverPending])
+    RETURNING album_id,rollover_pending,updated_at`, [connectionId, ctx.tenantId, albumId, ctx.actorId, rolloverPending])
   return rows[0]
 }
 
@@ -190,20 +191,25 @@ async function confirmAlbumRollover(ctx: AlbumContext, connectionId: string, alb
     WHERE tenant_id=$1 AND connection_id=$2 AND album_id=$3 AND rollover_pending
     RETURNING connection_id
   ), sources AS MATERIALIZED (
-    SELECT p.id,p.updated_at FROM confirmed
+    SELECT p.id,p.updated_at,
+      (j.report->>'albumErrorCode'='11' OR j.message ~ '1688 (接口调用失败（11）|错误码 11）)') AS missing
+    FROM confirmed
     JOIN collection_listing_shops shop ON shop.connection_id=confirmed.connection_id AND shop.tenant_id=$1
     JOIN integration_1688_collection_queue_jobs j ON j.connection_id=shop.connection_id AND j.tenant_id=$1
     JOIN collected_products p ON p.id=j.collected_product_id AND p.tenant_id=$1
     WHERE p.product_id IS NULL AND j.product_id IS NULL AND j.draft_id IS NULL
       AND j.phase='screening' AND j.status IN ('blocked','failed')
+      AND coalesce((j.report->>'autoResumes')::int,0)<3
       AND coalesce(j.report->>'albumErrorCode',
         CASE WHEN j.message LIKE 'AI 新图上传店铺相册失败：%'
-          AND j.message ~ '1688 (接口调用失败（13）|错误码 13）)' THEN '13' END)='13'
+          AND j.message ~ '1688 (接口调用失败（(11|13)）|错误码 (11|13)）)' THEN
+            CASE WHEN j.message ~ '1688 (接口调用失败（11）|错误码 11）)' THEN '11' ELSE '13' END END) IN ('11','13')
     ORDER BY p.id FOR UPDATE OF p
   ), resumed AS (
     UPDATE integration_1688_collection_queue_jobs j SET status='queued',attempts=0,available_at=now(),
       source_updated_at=p.updated_at,message='新相册已验证，已重新入队续传。',
-      report=(j.report-'uploadRounds'-'imageWaitSince'-'storageRevivals'-'albumErrorCode'-'autoResumes') || '{"resumeAlbumUpload":true}'::jsonb,
+      report=(j.report-'uploadRounds'-'imageWaitSince'-'storageRevivals'-'albumErrorCode'-'autoResumes') || '{"resumeAlbumUpload":true}'::jsonb
+        ||CASE WHEN p.missing THEN jsonb_build_object('autoResumes',coalesce((j.report->>'autoResumes')::int,0)+1) ELSE '{}'::jsonb END,
       worker_id=NULL,lease_until=NULL,updated_at=now()
     FROM sources p WHERE j.collected_product_id=p.id AND j.tenant_id=$1 AND j.connection_id=$2
       AND j.phase='screening' AND j.status IN ('blocked','failed') AND j.product_id IS NULL AND j.draft_id IS NULL
@@ -223,16 +229,22 @@ async function albumRequest(ctx: AlbumContext, connectionId: string, method: 'ge
 
 async function selectOrCreateAlbum(client: PoolClient, ctx: AlbumContext, connectionId: string, name: string, previousAlbumId?: string) {
   const listed = await albumRequest(ctx, connectionId, 'getList', { albumType: 'CUSTOM' })
-  const albums = (Array.isArray(listed.albumInfos) ? listed.albumInfos : []) as Album[]
-  const existing = albums.find(a => a?.name === name && /^\d{1,20}$/.test(String(a.albumID ?? '')) && String(a.albumID) !== previousAlbumId)?.albumID
+  const albums = albumList(listed)
+  const existing = albums.find(a => a?.name === name && /^[1-9]\d{0,19}$/.test(String(a.albumID ?? '')) && String(a.albumID) !== previousAlbumId)?.albumID
   const albumId = String(existing ?? (await albumRequest(ctx, connectionId, 'add', {
     name, description: '销途 CRM 自动上架生成的商品图片', authority: 0,
   })).albumID ?? '')
-  if (!/^\d{1,20}$/.test(albumId) || albumId === previousAlbumId) throw new IntegrationError('ALBUM_UNKNOWN', '平台未返回可用的新相册编号，请到店铺相册核对。', 502)
-  const chosen = await saveChosenAlbum(client, ctx, connectionId, albumId, previousAlbumId !== undefined)
+  if (!/^[1-9]\d{0,19}$/.test(albumId) || albumId === previousAlbumId) throw new IntegrationError('ALBUM_UNKNOWN', '平台未返回可用的新相册编号，请到店铺相册核对。', 502)
+  // Initial selection needs the same first-photo verification as a capacity rollover.
+  const chosen = await saveChosenAlbum(client, ctx, connectionId, albumId, true)
   await client.query("INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,after_data,request_id)VALUES($1,$2,'image.album.auto','1688_connection',$3,$4,$5)",
     [ctx.tenantId, ctx.actorId, connectionId, JSON.stringify({ albumId, name, created: existing == null, previousAlbumId }), ctx.requestId])
   return chosen
+}
+
+function albumList(listed: Record<string, unknown>): Album[] {
+  if (!Array.isArray(listed.albumInfos)) throw new IntegrationError('INVALID_RESPONSE', '1688 未返回有效的相册列表，暂不创建新相册。', 502)
+  return listed.albumInfos
 }
 
 export async function ensureAlbum(ctx: AlbumContext, connectionId: string) {
@@ -271,11 +283,56 @@ async function uploadToAvailableAlbum(ctx: AlbumContext, connectionId: string, a
   const upload = () => uploadPhoto(connectionId, ctx.tenantId, ctx.actorId, active.album_id, name, bytes, 'image/jpeg', ctx.requestId)
   let photo: unknown
   try { photo = await upload() } catch (error) {
-    if (!(error instanceof IntegrationError) || error.code !== '13') throw error
-    active = await switchFullAlbum(ctx, connectionId, active.album_id)
+    if (!(error instanceof IntegrationError) || !['11', '13'].includes(error.code)) throw error
+    const previous = active.album_id
+    active = error.code === '13' ? await switchFullAlbum(ctx, connectionId, previous) : await repairMissingAlbum(ctx, connectionId, previous)
+    if (active.album_id === previous) throw error // Let the bounded queue backoff wait for propagation.
     photo = await upload()
   }
   return { photo: photo as { url?: string; id?: string } | undefined, album: active }
+}
+
+async function repairMissingAlbum(ctx: AlbumContext, connectionId: string, missingAlbumId: string) {
+  return withAlbumLock(connectionId, async client => {
+    const current = await chosenAlbum(client, ctx, connectionId)
+    if (current && current.album_id !== missingAlbumId) return current
+    // Do not create duplicates while a new album is still propagating to the upload service.
+    if (current?.rollover_pending && current.updated_at && Date.now() - new Date(current.updated_at).getTime() < ALBUM_READY_GRACE_MS) return current
+    const albums = albumList(await albumRequest(ctx, connectionId, 'getList', { albumType: 'CUSTOM' }))
+    if (albums.some(a => String(a?.albumID) === missingAlbumId)) return current ?? { album_id: missingAlbumId, rollover_pending: false }
+    // A deleted/stale album is replaced only after a successful list confirms it is absent.
+    return selectOrCreateAlbum(client, ctx, connectionId, AUTO_ALBUM_NAME, missingAlbumId)
+  })
+}
+
+/** Historical initialization failures need proof of a later successful upload in this shop's current album. */
+export async function resumeMissingAlbumJobs(tenantId?: string) {
+  const { rows } = await db.query(`WITH sources AS MATERIALIZED (
+    SELECT p.id,p.updated_at,j.id AS job_id FROM integration_1688_collection_queue_jobs j
+    JOIN collected_products p ON p.id=j.collected_product_id AND p.tenant_id=j.tenant_id
+    JOIN collection_listing_shops shop ON shop.connection_id=j.connection_id AND shop.tenant_id=j.tenant_id
+    JOIN integration_1688_album_settings s ON s.connection_id=j.connection_id AND s.tenant_id=j.tenant_id AND NOT s.rollover_pending
+    WHERE ($1::uuid IS NULL OR j.tenant_id=$1) AND j.status IN ('blocked','failed') AND j.phase='screening'
+      AND j.product_id IS NULL AND j.draft_id IS NULL AND p.product_id IS NULL
+      AND coalesce((j.report->>'autoResumes')::int,0)<3
+      AND (j.report->>'albumErrorCode'='11'
+        OR (j.report->>'albumErrorCode' IS NULL AND j.message LIKE 'AI 新图上传店铺相册失败：%'
+          AND j.message ~ '1688 (接口调用失败（11）|错误码 11）)')
+        OR (j.message LIKE 'AI 新图已生成，但没能确定店铺相册：%'
+          AND (j.report->>'albumErrorCode' IN ('NETWORK_ERROR','INVALID_RESPONSE','PARTIAL_FAILURE','ALBUM_UNKNOWN','ISP_ERROR')
+            OR (j.report->>'albumErrorCode' IS NULL AND j.message ~ '(网关暂时无法连接|未返回可用的新相册编号|未返回有效的相册列表|相册服务暂不可用)'))))
+      AND EXISTS(SELECT 1 FROM image_assets a WHERE a.tenant_id=j.tenant_id AND a.photo_connection_id=j.connection_id
+        AND a.photo_album_id=s.album_id AND a.photo_status='uploaded' AND a.photo_uploaded_at>j.updated_at)
+    ORDER BY p.id FOR UPDATE OF p
+  ), resumed AS (
+    UPDATE integration_1688_collection_queue_jobs j SET status='queued',attempts=0,available_at=now(),
+      source_updated_at=p.updated_at,message='店铺相册已有后续成功上传，已重新入队续传。',worker_id=NULL,lease_until=NULL,updated_at=now(),
+      report=(j.report-'uploadRounds'-'imageWaitSince'-'storageRevivals'-'albumErrorCode')
+        ||jsonb_build_object('resumeAlbumUpload',true,'autoResumes',coalesce((j.report->>'autoResumes')::int,0)+1)
+    FROM sources p WHERE j.id=p.job_id AND j.status IN ('blocked','failed')
+    RETURNING j.collected_product_id
+  ) UPDATE collected_products p SET processing_status='ai_processing' FROM resumed r WHERE p.id=r.collected_product_id RETURNING p.id`, [tenantId ?? null])
+  return rows.length
 }
 
 /**

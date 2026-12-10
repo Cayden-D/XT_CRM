@@ -36,6 +36,7 @@ let publishOfferId = '990001'
 let albumUploads = 0, published: any = null, submits = 0, visionCalls = 0, addCalls = 0, listFails = true, uploadFailures = 0, uploadAttempts = 0, unreachable = 0
 const fullAlbums = new Set<string>()
 let capacityLimit: number | null = null, profileFull = false, profileCalls = 0, lostAddReply = false
+let missingUploadFailures = 0
 let albums: { albumID: number; name: string }[] = [{ albumID: 5, name: '其他相册' }]
 const uploadedTo: string[] = []
 const reply = (data: unknown) => new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -106,6 +107,7 @@ globalThis.fetch = async (input, init) => {
     }
     if (skuUploadFailures > 0 && String((form.get('imageBytes') as File).name).includes('sku_restyle')) { skuUploadFailures--; throw new TypeError('fixture SKU upload timeout') }
     const albumId = String(form.get('albumID'))
+    if (missingUploadFailures > 0) { missingUploadFailures--; return reply({ result: { errorCode: 11, errorMsg: 'fixture album not ready' } }) }
     if (fullAlbums.has(albumId) || (albumId === '777' && capacityLimit !== null && albumUploads >= capacityLimit)) {
       return reply({ error_code: '0', result: { errorCode: 13, errorMsg: 'fixture album full' } })
     }
@@ -524,6 +526,48 @@ try {
   assert.equal((await db.query('SELECT count(*)::int AS n FROM image_assets WHERE collected_product_id=$1',[tooMany])).rows[0].n,0)
   assert.equal(submits,beforeLimitSubmits)
 
+  // Initial creation can time out and uploads can return 11. Keep the generated batch and wait within a fixed budget.
+  await setSkuRestyle(false)
+  const initialSource=await collect(connection.id),initialSubmits=submits
+  await db.query('UPDATE collected_products SET detail_images=$2 WHERE id=$1',[initialSource,JSON.stringify(['https://gview.alicdn.com/17373642317481/1.0.0/img/17449618423283.png'])])
+  await db.query('UPDATE integration_1688_collection_queue_jobs j SET source_updated_at=p.updated_at FROM collected_products p WHERE j.collected_product_id=p.id AND p.id=$1',[initialSource])
+  const initialBatch=(await run(initialSource)).report.imageBatch
+  for(let i=0;i<5;i++)await drain()
+  const initialBalance=Number((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1',[actor])).rows[0].credits)
+  await db.query('DELETE FROM integration_1688_album_settings WHERE connection_id=$1',[connection.id])
+  albums=[];lostAddReply=true
+  const creationsBeforeInit=addCalls
+  let initializing=await run(initialSource)
+  assert.equal(initializing.status,'queued');assert.match(initializing.message,/相册初始化暂未完成/)
+  assert.equal(initializing.report.uploadRounds,1)
+  missingUploadFailures=9
+  for(let round=2;round<=4;round++){
+    initializing=await run(initialSource)
+    assert.equal(initializing.report.uploadRounds,round)
+    assert.equal(initializing.status,round===4?'blocked':'queued')
+    assert.equal(initializing.report.imageBatch,initialBatch)
+  }
+  assert.equal(initializing.report.albumErrorCode,'11')
+  assert.equal(addCalls,creationsBeforeInit+1,'a lost creation reply and propagation lag never create duplicate albums')
+  assert.equal(submits-initialSubmits,8,'album retries reuse the eight completed pictures')
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM image_assets WHERE batch_id=$1 AND photo_status IS NOT NULL',[initialBatch])).rows[0].n,0,'a definite rejection leaves no uncertain uploads')
+  assert.equal(Number((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1',[actor])).rows[0].credits),initialBalance,'no listing fee on initialization failure')
+
+  // A later collected product succeeds, confirming the album and resuming the original source automatically.
+  const laterSource=await collect(connection.id)
+  await run(laterSource)
+  for(let i=0;i<5;i++)await drain()
+  assert.equal((await run(laterSource)).report.generatedImages,8)
+  const initialResumed=await job(initialSource)
+  assert.deepEqual([initialResumed.status,initialResumed.report.imageBatch,initialResumed.report.resumeAlbumUpload,initialResumed.report.autoResumes],['queued',initialBatch,true,1])
+  publishOfferId='990004'
+  assert.equal((await run(laterSource)).status,'published')
+  assert.equal((await run(initialSource)).report.generatedImages,8)
+  publishOfferId='990005'
+  assert.equal((await run(initialSource)).status,'published')
+  assert.equal(submits-initialSubmits,16,'both products generate once despite initialization, upload and queue retries')
+  assert.equal(Number((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1',[actor])).rows[0].credits),initialBalance-32,'each listing charges for exactly eight changed pictures once')
+
   // A newly re-collected source cannot reuse old pictures just because shop and template still match.
   await setSkuRestyle(false)
   const recollectedSource=await collect(connection.id),originalBatch=(await run(recollectedSource)).report.imageBatch
@@ -532,7 +576,7 @@ try {
   const freshBatch=(await run(recollectedSource)).report.imageBatch
   assert.ok(freshBatch);assert.notEqual(freshBatch,originalBatch,'only a current collection snapshot can reuse its images')
 
-  console.log(JSON.stringify({ offKeepsBlocking: 'ok', generatesEight: 'ok', shopTemplates: 'ok', albumFailureStops: 'ok', albumCreatedOnce: 'ok', albumFoundByName: 'ok', albumRolloverRecovery: 'ok', retryReusesBatch: 'ok', recollectionStartsNewBatch: 'ok', publishedUnchecked: 'ok', skuAsCollected: 'ok', skuRestyle: 'ok', skuMapping: 'ok', skuConsistencyRetry: 'ok', skuUploadResume: 'ok', skuPolicySnapshot: 'ok', skuLimit: 'ok', heroCopy: 'ok', sourcePackage: 'ok', generationRetried: 'ok', retryContinuesListing: 'ok', uploadRetried: 'ok', ossSavedAgain: 'ok', creditsChecked: 'ok', creditsCharged: 'ok', autoResume: 'ok', livePlatformWrites: 0 }))
+  console.log(JSON.stringify({ offKeepsBlocking: 'ok', generatesEight: 'ok', shopTemplates: 'ok', albumFailureStops: 'ok', albumCreatedOnce: 'ok', albumFoundByName: 'ok', albumRolloverRecovery: 'ok', albumInitializationRetry: 'ok', missingAlbumQueueRecovery: 'ok', gviewDetails: 'ok', retryReusesBatch: 'ok', recollectionStartsNewBatch: 'ok', publishedUnchecked: 'ok', skuAsCollected: 'ok', skuRestyle: 'ok', skuMapping: 'ok', skuConsistencyRetry: 'ok', skuUploadResume: 'ok', skuPolicySnapshot: 'ok', skuLimit: 'ok', heroCopy: 'ok', sourcePackage: 'ok', generationRetried: 'ok', retryContinuesListing: 'ok', uploadRetried: 'ok', ossSavedAgain: 'ok', creditsChecked: 'ok', creditsCharged: 'ok', autoResume: 'ok', livePlatformWrites: 0 }))
 } finally {
   globalThis.fetch = originalFetch
   Object.assign(OSS.prototype, originalOss)
