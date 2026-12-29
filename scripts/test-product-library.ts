@@ -109,11 +109,73 @@ try{
   assert.deepEqual((await list('',auth(['product:read'],tenants[1]))).categories,[],'category facets remain tenant scoped')
   await db.query(`INSERT INTO integration_1688_listings(tenant_id,connection_id,offer_id,title,status,snapshot)VALUES($1,$2,'750002','已删除商品','deleted',$3)`,[t,shop.id,JSON.stringify({categoryName:'已删除类目'})])
   assert.equal((await list()).categories.some((c:any)=>c.name==='已删除类目'),false)
+
+  // Catalogue covers use their own gallery and never overwrite publishable product images or the platform snapshot.
+  const uploadReal = async (background: string, headers=auth()) => {
+    const img = await sharp({create:{width:800,height:600,channels:3,background}}).jpeg().toBuffer()
+    const response = await call('POST','/api/products/library/images',{content:img.toString('base64')},headers)
+    assert.equal(response.statusCode,201,response.body)
+    return response.json().data as { ref:string; url:string }
+  }
+  const real = await uploadReal('#5585aa'), platformPhoto = await uploadReal('#edc37a'), outsidePhoto = await uploadReal('#ad6e44',auth(['*'],tenants[1]))
+  const photoBase = '/api/products/catalog/photos'
+  const localPhotos = `${photoBase}/product/${id}`, offerPhotos = `${photoBase}/listing/${listing}`
+  const attach = (path:string, image:{ref:string}, headers=auth()) => call('PATCH',path,{action:'add',imageId:image.ref.slice(14)},headers)
+  const selectCover = (path:string, photoId:string|null) => call('PATCH',path,{action:'cover',photoId})
+  const assetPath = (url:string) => new URL(url).pathname
+  const libraryItem = async (key:string) => (await list()).data.find((item:any)=>item.id===key)
+  const platformItem = async (key:string) => (await call('GET','/api/products/catalog')).json().data.find((item:any)=>item.id===key)
+  assert.equal((await call('GET',localPhotos,undefined,auth(['customer_ops:read']))).statusCode,403)
+  assert.equal((await attach(localPhotos,real,auth(['product:read']))).statusCode,403)
+  assert.equal((await attach(localPhotos,outsidePhoto)).statusCode,400)
+  assert.equal((await call('GET',offerPhotos,undefined,auth(['integration:read'],tenants[1]))).statusCode,404)
+  const attached = await attach(localPhotos,real)
+  assert.equal(attached.statusCode,200,attached.body)
+  const realId = attached.json().data.photos[0].id
+  assert.equal(attached.json().data.coverId,null,'upload leaves the current cover selected')
+  assert.equal((await attach(localPhotos,real)).json().data.photos.length,1)
+  assert.equal(assetPath((await libraryItem(id)).image_url),assetPath(photo.url))
+  assert.equal((await selectCover(localPhotos,realId)).statusCode,200)
+  assert.equal(assetPath((await libraryItem(id)).image_url),assetPath(real.url))
+  const withRealCover=(await call('GET',`/api/products/library/products/${id}`)).json().data
+  assert.equal(assetPath(withRealCover.catalog_cover_url),assetPath(real.url))
+  assert.deepEqual(withRealCover.image_refs,[photo.ref])
+  assert.equal((await selectCover(offerPhotos,realId)).statusCode,404)
+  const offerAttached=await attach(offerPhotos,platformPhoto)
+  assert.equal(offerAttached.statusCode,200,offerAttached.body)
+  const offerPhotoId=offerAttached.json().data.photos[0].id
+  assert.equal((await selectCover(offerPhotos,offerPhotoId)).statusCode,200)
+  assert.equal(assetPath((await platformItem(listing)).image_url),assetPath(platformPhoto.url))
+  assert.equal(assetPath((await libraryItem(listing)).image_url),assetPath(platformPhoto.url))
+  const beforeLink=(await db.query('SELECT product_id,snapshot FROM integration_1688_listings WHERE id=$1',[listing])).rows[0]
+  assert.equal(beforeLink.product_id,null)
+  assert.deepEqual(beforeLink.snapshot.image.images,['https://cbu01.alicdn.com/img/ibank/platform.jpg'])
+
   const beforeTotal=(await list()).total
   const profile=await call('POST',`/api/products/catalog/listings/${listing}/profile`,{})
   assert.equal(profile.statusCode,201,profile.body)
   const profileId=profile.json().data.productId
   page=await list('?origin=platform');assert.equal(page.total,1);assert.equal(page.data[0].kind,'product');assert.equal(page.data[0].id,profileId)
+  assert.equal(assetPath(page.data[0].image_url),assetPath(platformPhoto.url),'a photo saved before linking stays visible on the product')
+  const linkedPhotos=`${photoBase}/product/${profileId}`
+  assert.equal((await call('GET',linkedPhotos)).json().data.coverId,offerPhotoId)
+  const sharedPhoto=await attach(linkedPhotos,real)
+  assert.equal(sharedPhoto.statusCode,200,sharedPhoto.body)
+  const sharedPhotoId=sharedPhoto.json().data.photos.find((item:any)=>item.id!==offerPhotoId).id
+  const coverUpdates=await Promise.all([selectCover(linkedPhotos,sharedPhotoId),selectCover(offerPhotos,offerPhotoId)])
+  assert.ok(coverUpdates.every(result=>result.statusCode===200))
+  const selected=(await call('GET',linkedPhotos)).json().data
+  assert.equal(selected.coverId,(await call('GET',offerPhotos)).json().data.coverId)
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM product_catalog_photos WHERE (product_id=$1 OR listing_id=$2) AND cover_set_at IS NOT NULL',[profileId,listing])).rows[0].n,1)
+  assert.equal(assetPath((await platformItem(listing)).image_url),assetPath(selected.coverUrl))
+  assert.equal((await selectCover(linkedPhotos,null)).statusCode,200)
+  assert.equal((await call('GET',offerPhotos)).json().data.coverId,null)
+  assert.equal((await libraryItem(profileId)).image_url,beforeLink.snapshot.image.images[0])
+  const detached=await call('PATCH',localPhotos,{action:'remove',photoId:realId})
+  assert.equal(detached.statusCode,200,detached.body)
+  assert.equal(detached.json().data.coverId,null)
+  assert.equal(assetPath((await libraryItem(id)).image_url),assetPath(photo.url))
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM product_library_images WHERE id=$1',[real.ref.slice(14)])).rows[0].n,1,'removing one attachment does not delete a shared image')
   assert.equal((await list()).total,beforeTotal)
   assert.equal((await list('?category='+encodeURIComponent('车用吸尘器'))).total,1,'profiling does not duplicate category counts')
   await db.query('UPDATE products SET category=NULL WHERE id=$1',[profileId])
@@ -179,7 +241,7 @@ try{
   assert.equal(financials({salePrice:0,costPrice:2,taxFee:0,otherFee:0}).margin,null)
   assert.equal(financials({salePrice:1,costPrice:2,taxFee:0,otherFee:0}).profit,-1)
   assert.equal(networkCalls,0)
-  console.log(JSON.stringify({localSave:'ok',photos:'ok',skuPricing:'ok',taxProfit:'ok',missingCosts:'ok',classification:'ok',categoryFilter:'ok',platformCategoryFallback:'ok',unifiedCatalog:'ok',profileDedup:'ok',shopFilter:'ok',publishedOnly:'ok',expiredProfilesHidden:'ok',sharedShopVisibility:'ok',paginationAndFacets:'ok',skuIdentity:'ok',boundSkuProtection:'ok',atomicSave:'ok',concurrency:'ok',permissions:'ok',isolation:'ok',livePlatformCalls:0}))
+  console.log(JSON.stringify({localSave:'ok',photos:'ok',catalogPhotoUploadAndCover:'ok',linkedCatalogueCover:'ok',skuPricing:'ok',taxProfit:'ok',missingCosts:'ok',classification:'ok',categoryFilter:'ok',platformCategoryFallback:'ok',unifiedCatalog:'ok',profileDedup:'ok',shopFilter:'ok',publishedOnly:'ok',expiredProfilesHidden:'ok',sharedShopVisibility:'ok',paginationAndFacets:'ok',skuIdentity:'ok',boundSkuProtection:'ok',atomicSave:'ok',concurrency:'ok',permissions:'ok',isolation:'ok',livePlatformCalls:0}))
 }finally{
   globalThis.fetch=originalFetch;OSS.prototype.put=originalPut
   for(const t of tenants){await db.query('DELETE FROM audit_logs WHERE tenant_id=$1',[t]);await db.query('DELETE FROM tenants WHERE id=$1',[t])}

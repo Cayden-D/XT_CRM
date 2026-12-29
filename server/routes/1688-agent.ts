@@ -71,11 +71,11 @@ export async function agent1688Routes(app:FastifyInstance,publish:Publisher){
 }
 
 /** Runs with the text model of the requesting account's team. */
-export async function runAgentDraft(request:Pick<FastifyRequest,'params'|'body'|'authUser'|'id'>,publish:Publisher,queue?:{id:string;workerId:string;skipImageCheck?:boolean}){
+export async function runAgentDraft(request:Pick<FastifyRequest,'params'|'body'|'authUser'|'id'>,publish:Publisher,queue?:{id:string;workerId:string}){
   const team=await teamOf(request.authUser.tenantId,request.authUser.sub)
   return withTextModel(team.textModel,()=>agentDraft(request,publish,queue))
 }
-async function agentDraft(request:Pick<FastifyRequest,'params'|'body'|'authUser'|'id'>,publish:Publisher,queue?:{id:string;workerId:string;skipImageCheck?:boolean}){
+async function agentDraft(request:Pick<FastifyRequest,'params'|'body'|'authUser'|'id'>,publish:Publisher,queue?:{id:string;workerId:string}){
     const {id}=idSchema.parse(request.params),{revision}=z.object({revision:z.number().int().positive()}).parse(request.body)
     const tenant=request.authUser.tenantId
     let draft=(await db.query('SELECT * FROM integration_1688_publish_drafts WHERE id=$1 AND tenant_id=$2',[id,tenant])).rows[0]
@@ -115,12 +115,17 @@ async function agentDraft(request:Pick<FastifyRequest,'params'|'body'|'authUser'
       const avoid=sourceNames(source,product,ownNames)
       let formValues=await prepareAgentFields(draft.platform_schema,{...current,catProp},product,reviewed,avoid)
       report={...report,title:formValues.title}
-      const {images,skuImageSample}=publishingImageSample(formValues)
-      // Pictures generated for this listing are published unchecked when the owner chose so (AI images on).
-      const findings=queue?.skipImageCheck?[]:await inspectPublishingImages(images,ownNames)
-      report={...report,images:findings,...(queue?.skipImageCheck?{imagesUnchecked:true}:skuImageSample?{skuImageSample}:{})}
-      const risky=findings.filter(i=>!i.readable||i.watermark||i.rightsRisk||i.uncertain)
-      if(risky.length)throw new IntegrationError('AGENT_IMAGE_RISK',`图片检查未通过：${risky.map(i=>i.reason||'图片无法读取或存在明确标识').join('；')}。请核对原图或替换图片；不能通过编辑原图消除明确的公司水印或品牌 Logo。`,400)
+      let skuImageSample
+      if(queue){
+        report={...report,images:[],imagesUnchecked:true}
+      }else{
+        const sample=publishingImageSample(formValues)
+        skuImageSample=sample.skuImageSample
+        const findings=await inspectPublishingImages(sample.images,ownNames)
+        report={...report,images:findings,...(skuImageSample?{skuImageSample}:{})}
+        const risky=findings.filter(i=>!i.readable||i.watermark||i.rightsRisk||i.uncertain)
+        if(risky.length)throw new IntegrationError('AGENT_IMAGE_RISK',`图片检查未通过：${risky.map(i=>i.reason||'图片无法读取或存在明确标识').join('；')}。请核对原图或替换图片；不能通过编辑原图消除明确的公司水印或品牌 Logo。`,400)
+      }
       const facts=attributeFacts(product,reviewed,source,ownBrand?.name),pictures=attributePictures(formValues)
       const fill=await fillRequiredAttributes(draft.platform_schema,formValues,facts,pictures)
       formValues=fill.values
@@ -171,7 +176,7 @@ async function agentDraft(request:Pick<FastifyRequest,'params'|'body'|'authUser'
         }
       }
       const estimateCount=ai.filled.filter(item=>item.evidence==='estimated').length
-      const summary=[estimateCount?`其中 ${estimateCount} 项为 AI 推测，请上架后人工审核修改`:'',ai.filled.length?`AI 代填 ${ai.filled.length} 项属性`:'',ai.repairs.length?`平台拒绝后自动修复 ${ai.repairs.length} 次`:'',skuImageSample&&!queue?.skipImageCheck?`SKU 图片抽查 ${skuImageSample.checked}/${skuImageSample.total} 张`:''].filter(Boolean).join('，')
+      const summary=[estimateCount?`其中 ${estimateCount} 项为 AI 推测，请上架后人工审核修改`:'',ai.filled.length?`AI 代填 ${ai.filled.length} 项属性`:'',ai.repairs.length?`平台拒绝后自动修复 ${ai.repairs.length} 次`:'',skuImageSample?`SKU 图片抽查 ${skuImageSample.checked}/${skuImageSample.total} 张`:''].filter(Boolean).join('，')
       await db.query("UPDATE integration_1688_agent_jobs SET status='published',report=$2,message=$3,updated_at=now() WHERE id=$1",[job.id,JSON.stringify(report),`已提交平台；审核状态以平台为准。${summary?`${summary}，可在任务详情核对。`:''}${report.skuWarning?`注意：${report.skuWarning}`:report.skuCheck&&report.skuCheck!=='unread'?`${report.skuCheck}。`:''}`])
     }catch(error){
       const state=(await db.query('SELECT status FROM integration_1688_publish_drafts WHERE id=$1 AND tenant_id=$2',[id,tenant])).rows[0]?.status

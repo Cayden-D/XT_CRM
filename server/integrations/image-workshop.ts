@@ -375,7 +375,14 @@ async function complete(asset: Asset, png: Buffer, cost?: number) {
   else if (mode === CUSTOM_HERO_FRAME) normalized = await applyCustomHeroFrame(decoded.png, width, height, await readImage(asset.options.heroFrameKey, asset.tenant_id), asset.options.heroFrameInsets)
   else if (asset.options.brand?.logo) normalized = await applyLogo(decoded.png, await readImage(await brandLogoOf(asset), asset.tenant_id))
   const key = await storeImage(asset.tenant_id, asset.id, normalized)
-  if (asset.operation === 'sku_restyle') await verifySkuRestyle(await referenceUrl(asset.tenant_id, asset.reference_urls[0]), await imageUrl(key, asset.tenant_id), asset.options.skuTextModel as QwenModel)
+  if (asset.operation === 'sku_restyle') {
+    await verifySkuRestyle(
+      await referenceUrl(asset.tenant_id, asset.reference_urls[0]),
+      await imageUrl(key, asset.tenant_id),
+      asset.options.skuTextModel as QwenModel,
+      asset.options.skuRestyleVersion ?? '1',
+    )
+  }
   let finding: Finding | undefined
   // Made for automatic listing with AI images on: the owner chose to publish generated pictures without screening.
   if (asset.options.unchecked) finding = { readable: true, watermark: false, rightsRisk: false, reason: asset.operation === 'sku_restyle' ? '已通过 SKU 商品及规格一致性校验；未检查水印/Logo。' : '未检查：已开启 AI 生图自动上架，生成图不做水印/Logo 复检。' }

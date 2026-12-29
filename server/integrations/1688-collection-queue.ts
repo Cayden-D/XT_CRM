@@ -3,13 +3,11 @@ import type { PoolClient } from 'pg'
 import { db } from '../db.js'
 import { config } from '../config.js'
 import { IntegrationError } from './1688.js'
-import { inspectPublishingImages, publishingImageSample, publishingImages } from './1688-agent.js'
 import { createDraftFromProduct } from './1688-drafts.js'
 import { saveCollectedPackage } from './product-attributes.js'
 import { requireListingCredits, teamOf } from './teams.js'
-import { ownBrandNames } from './brands.js'
 import { skuRestylePrompt, SKU_RESTYLE_VERSION } from './sku-image-restyle.js'
-import { DETAIL_TYPES, LISTING_MAIN_TYPES, SUITE_COPY_VERSION, heroCopy, productFacts, suiteDesign, sourceUrl, type GeneratedType } from './image-workshop.js'
+import { DETAIL_TYPES, LISTING_MAIN_TYPES, SUITE_COPY_VERSION, heroCopy, productFacts, suiteDesign, type GeneratedType } from './image-workshop.js'
 import { defaultBrand } from './brands.js'
 import { heroDesignForShop } from './shop-hero-templates.js'
 import { CUSTOM_HERO_FRAME } from './hero-reference-frame.js'
@@ -51,17 +49,32 @@ export async function enqueueCollectedProduct(client:PoolClient,source:Json,acto
   return job?.id||null
 }
 
+/** References passed to 1688 or an image model. Server-side album downloads use their own trusted source policy. */
+function listingImageUrl(raw: unknown): string {
+  try {
+    if (typeof raw === 'string' && raw.trim()) {
+      const value = raw.trim()
+      const url = new URL(value.startsWith('img/') ? `https://cbu01.alicdn.com/${value}` : value.startsWith('//') ? `https:${value}` : value)
+      if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) {
+        if (url.protocol === 'http:') url.protocol = 'https:'
+        return url.href
+      }
+    }
+  } catch { /* Invalid URL. */ }
+  throw new IntegrationError('QUEUE_IMAGE_URL', '商品图片地址无效，请更新图片后重新入队。', 400)
+}
+
 function checkedSource(source:Json,variants:Json[]){
   if(source.source!=='1688'||!/^[0-9]{1,20}$/.test(String(source.source_category_id||'')))throw new IntegrationError('QUEUE_CATEGORY','来源类目 ID 缺失或不适用于 1688 发布，请人工核对。',400)
   if(source.currency!=='CNY')throw new IntegrationError('QUEUE_PRICE','自动上品需要人民币报价，请人工核对币种。',400)
   if(!variants.length)quantityQuote(source)
   if(variants.some(v=>v.price==null||v.stock==null||!Number.isFinite(Number(v.price))||Number(v.price)<=0||!Number.isInteger(Number(v.stock))||Number(v.stock)<0))throw new IntegrationError('QUEUE_SKU','来源 SKU 价格或库存缺失、非整数或不合法，请人工核对。',400)
   if(!source.main_image_url||!Array.isArray(source.gallery_images)||!Array.isArray(source.detail_images)||!source.detail_images.length)throw new IntegrationError('QUEUE_IMAGES','来源主图或详情图缺失，不能自动上品。',400)
-  const sample=publishingImageSample({primaryPicture:[source.main_image_url,...source.gallery_images],description:source.detail_images,skuTable:variants.map(v=>v.image_url)})
-  const main=publishingImages({main:source.main_image_url})[0]
-  const gallery=(source.gallery_images||[]).map((url:string)=>publishingImages({image:url})[0])
-  const details=source.detail_images.map((url:string)=>publishingImages({image:url})[0])
-  return {sample,main,gallery,details}
+  return {
+    main: listingImageUrl(source.main_image_url),
+    gallery: source.gallery_images.map(listingImageUrl) as string[],
+    details: source.detail_images.map(listingImageUrl) as string[],
+  }
 }
 
 async function claim(workerId:string){
@@ -86,22 +99,18 @@ async function activeActor(job:QueueJob){
   return actor
 }
 
-async function publishThroughAgent(job:QueueJob,draft:Json,actor:Json,report:Json,skipImageCheck=false){
+async function publishThroughAgent(job:QueueJob,draft:Json,actor:Json,report:Json){
   await db.query("UPDATE integration_1688_collection_queue_jobs SET phase='publishing',draft_id=$2,updated_at=now() WHERE id=$1 AND worker_id=$3 AND status='processing'",[job.id,draft.id,job.worker_id])
-  const result=await runAgentDraft({params:{id:draft.id},body:{revision:draft.revision},authUser:{sub:actor.id,tenantId:job.tenant_id,email:actor.email,displayName:actor.display_name,roles:[],permissions:[]},id:job.id},publishDraft,{id:job.id,workerId:job.worker_id,skipImageCheck})
+  const result=await runAgentDraft({params:{id:draft.id},body:{revision:draft.revision},authUser:{sub:actor.id,tenantId:job.tenant_id,email:actor.email,displayName:actor.display_name,roles:[],permissions:[]},id:job.id},publishDraft,{id:job.id,workerId:job.worker_id})
   const agent=result.data as Json
-  const sample=report.skuImageSample
-  const message=(agent.message||'Agent 任务未完成。')+(sample&&!agent.report?.skuImageSample?`来源 SKU 图片抽查 ${sample.checked}/${sample.total} 张。`:'')
-  await finish(job,agent.status==='published'?'published':agent.status==='unknown'?'unknown':agent.status==='blocked'?'blocked':'failed',message,{...report,agentJobId:agent.id,agentReport:agent.report})
+  await finish(job,agent.status==='published'?'published':agent.status==='unknown'?'unknown':agent.status==='blocked'?'blocked':'failed',agent.message||'Agent 任务未完成。',{...report,images:[],imagesUnchecked:true,agentJobId:agent.id,agentReport:agent.report})
 }
 
 /** A job that already has a draft goes straight back to the agent; the source and product were dealt with the first time. */
 async function resumeDraft(job:QueueJob){
-  const draft=(await db.query("SELECT id,revision FROM integration_1688_publish_drafts WHERE id=$1 AND tenant_id=$2 AND status IN ('draft','failed') AND offer_id IS NULL",[job.draft_id,job.tenant_id])).rows[0]
+  const draft=(await db.query("SELECT id,revision FROM integration_1688_publish_drafts WHERE id=$1 AND tenant_id=$2 AND connection_id=$3 AND status IN ('draft','failed') AND offer_id IS NULL",[job.draft_id,job.tenant_id,job.connection_id])).rows[0]
   if(!draft)throw new IntegrationError('QUEUE_DRAFT_STATE','发布草稿已提交或结果待核对，不能自动重试。',409)
-  // A draft made from generated pictures keeps going without screening, as it started.
-  const generated=Boolean((await db.query("SELECT 1 FROM image_assets WHERE collected_product_id=$1 AND options->>'unchecked'='true' AND applied_to IS NOT NULL LIMIT 1",[job.collected_product_id])).rows.length)
-  await publishThroughAgent(job,draft,await activeActor(job),{resumed:true},generated&&Boolean(await autoImages(job.tenant_id)))
+  await publishThroughAgent(job,draft,await activeActor(job),{...job.report,resumed:true})
 }
 
 /** Puts the job back in line without counting an attempt; the wait is bounded by IMAGE_WAIT_MS. */
@@ -113,7 +122,7 @@ function skuImageGroups(variants:Json[]){
   const groups=new Map<string,{url:string;ids:string[];labels:string[];variants:Json[]}>()
   for(const variant of variants){
     if(!variant.image_url)continue
-    const url=sourceUrl(variant.image_url)
+    const url=listingImageUrl(variant.image_url)
     const group=groups.get(url)??{url,ids:[],labels:[],variants:[]}
     group.ids.push(variant.id);group.labels.push(variant.label);group.variants.push({id:variant.id,label:variant.label,attributes:variant.attributes});groups.set(url,group)
   }
@@ -131,7 +140,7 @@ function skuPlanMatches(variants:Json[],assets:Json[],expected:number){
 }
 
 /** Generates the listing's pictures (or reuses an unfinished batch), then puts them into the album and the product. */
-async function generateListingImages(job:QueueJob,source:Json,variants:Json[],actor:Json,settings:({ suite_model: string } & AutoImageSettings)|null,state:Json):Promise<ImageStep>{
+async function generateListingImages(job:QueueJob,source:Json,variants:Json[],actor:Json,settings:AutoImageSettings|null,state:Json,refs:string[]):Promise<ImageStep>{
   const resumeUpload=state.resumeAlbumUpload===true
   const design=state.imageBatch||resumeUpload?null:await heroDesignForShop(job.tenant_id,job.connection_id)
   const frame=design?.frame
@@ -169,8 +178,7 @@ async function generateListingImages(job:QueueJob,source:Json,variants:Json[],ac
   }
   if(!state.imageBatch){
     if(resumeUpload||!settings)return {kind:'block',message:'找不到该店铺已生成的图片批次，请在采集商品的「商品图片」中核对。'}
-    const facts=await productFacts(job.tenant_id,source.id),refs=facts.gallery.slice(0,4)
-    if(!refs.length)return {kind:'block',message:'没有可用作参考的商品主图，无法生成新图。'}
+    const facts=await productFacts(job.tenant_id,source.id)
     const batch=randomUUID()
     facts.heroReferenceFrame=frame
     facts.shopCopy=design?.copy
@@ -285,12 +293,11 @@ async function processJob(job:QueueJob){
   const settings=await autoImages(job.tenant_id)
   // Pictures are made with the team's image model (set by the super administrator).
   const auto=settings&&{...settings,suite_model:team.imageModel}
-  let report:Json
-  let variantImage=(url:string|null)=>url
   if((auto||previous.imageBatch||previous.resumeAlbumUpload)&&!previous.generatedImages){
-    const state:Json={sourceTitle:source.title,sourceCategoryId:source.source_category_id,imageBatch:previous.imageBatch,resumeAlbumUpload:previous.resumeAlbumUpload,autoResumes:previous.autoResumes,gviewHostRecovery:previous.gviewHostRecovery,uploadRounds:previous.uploadRounds,storageRevivals:previous.storageRevivals,imageWaitSince:previous.imageWaitSince||new Date().toISOString()}
+    const state:Json={sourceTitle:source.title,sourceCategoryId:source.source_category_id,imageBatch:previous.imageBatch,resumeAlbumUpload:previous.resumeAlbumUpload,autoResumes:previous.autoResumes,imageHostResumed:previous.imageHostResumed,uploadRounds:previous.uploadRounds,storageRevivals:previous.storageRevivals,imageWaitSince:previous.imageWaitSince||new Date().toISOString()}
     if(Date.now()-Date.parse(state.imageWaitSince)>IMAGE_WAIT_MS){await finish(job,'blocked',`AI 生图等待超时（${IMAGE_WAIT_MS/60_000} 分钟），请在采集商品的「商品图片」里查看后重新入队。`,state);return}
-    const step=await generateListingImages(job,source,variants,actor,auto,state)
+    const refs=[...new Set([images.main,...images.gallery])].slice(0,4)
+    const step=await generateListingImages(job,source,variants,actor,auto,state,refs)
     if(step.kind==='block'){await finish(job,'blocked',step.message,state);return}
     if(step.kind==='wait'){await defer(job,step.message,state);return}
     await defer(job,`已生成并上传 ${step.count} 张 AI 新图，继续上架。`,{...state,generatedImages:step.count},1)
@@ -298,45 +305,19 @@ async function processJob(job:QueueJob){
   }
   const restyledSku=previous.skuRestyleEnabled===true
   const skuImageMap=previous.skuImageMap??{}
-  if(restyledSku&&variants.some(v=>v.image_url&&!skuImageMap[sourceUrl(v.image_url)])){
+  if(restyledSku&&variants.some(v=>v.image_url&&!skuImageMap[listingImageUrl(v.image_url)])){
     await finish(job,'blocked','AI 生图失败：微调后的 SKU 图片对应关系缺失，请核对后重新入队。',previous);return
   }
-  if(auto||restyledSku){
-    // Generated SKU images have passed a separate original/result consistency check.
-    report={images:[],imagesUnchecked:true,generatedImages:previous.generatedImages,imageBatch:previous.imageBatch,skuRestyleEnabled:restyledSku,generatedSkuImages:previous.generatedSkuImages,skuImageMap,sourceTitle:source.title,sourceCategoryId:source.source_category_id}
-  }else{
-    const findings=await inspectPublishingImages(images.sample.images,await ownBrandNames(job.tenant_id,job.connection_id))
-    const {skuImageSample}=images.sample
-    report={images:findings,sourceTitle:source.title,sourceCategoryId:source.source_category_id,...(skuImageSample?{skuImageSample}:{})}
-    const bad=new Set(findings.filter(item=>!item.readable||item.watermark||item.rightsRisk||item.uncertain).map(item=>item.url))
-    const unreadable=findings.filter(item=>!item.readable)
-    if(unreadable.length){await finish(job,'blocked',`图片检查未通过：${unreadable.length} 张图片无法读取，请核对原图。`,report);return}
-    const flaggedMain=[images.main,...images.gallery].filter(url=>bad.has(url))
-    if(flaggedMain.length){
-      const why=[...new Set(findings.filter(item=>flaggedMain.includes(item.url)).map(item=>item.reason))].join('；')
-      await finish(job,'blocked',`图片检查未通过：主图带有他人标识（${flaggedMain.length} 张：${why}）。开启「设置 → 自动上架 → AI 图片自动处理」后，会为每件商品生成全新的主图和详情图。`,report);return
-    }
-    // Detail and SKU pictures with someone else's mark are left out of the listing.
-    const keptDetails=images.details.filter(url=>!bad.has(url))
-    const droppedDetails=images.details.length-keptDetails.length
-    if(droppedDetails&&!keptDetails.length){await finish(job,'blocked','图片检查未通过：全部详情图都带有他人标识，请更换详情图后重新入队。',report);return}
-    images.details=keptDetails
-    const screened=new Set(images.sample.images)
-    variantImage=(url:string|null)=>{
-      if(!url)return null
-      try{
-        const clean=publishingImages({image:url})[0]
-        return screened.has(clean)&&!bad.has(clean)?url:null
-      }catch{return null}
-    }
-    const droppedSku=variants.filter(v=>v.image_url&&!variantImage(v.image_url)).length
-    if(droppedDetails||droppedSku)report.droppedImages={details:droppedDetails,sku:droppedSku}
+  const report:Json={
+    images:[],imagesUnchecked:true,imageHostResumed:previous.imageHostResumed,generatedImages:previous.generatedImages,imageBatch:previous.imageBatch,
+    skuRestyleEnabled:restyledSku,generatedSkuImages:previous.generatedSkuImages,skuImageMap,
+    sourceTitle:source.title,sourceCategoryId:source.source_category_id,
   }
   // SKU pictures go into the shop's album first (the platform shows only its own album's pictures on sale values).
   const rehosted=new Map<string,string>()
-  const skuPictures=[...new Set(variants.map(v=>variantImage(v.image_url)).filter((u):u is string=>Boolean(u)))]
+  const skuPictures=[...new Set(variants.map(v=>v.image_url as string|null).filter((u):u is string=>Boolean(u)))]
   if(restyledSku){
-    for(const url of skuPictures)rehosted.set(url,skuImageMap[sourceUrl(url)])
+    for(const url of skuPictures)rehosted.set(url,skuImageMap[listingImageUrl(url)])
     report.skuPictures={uploaded:rehosted.size,failed:0,restyled:true}
   }else if(skuPictures.length){
     const ctx={tenantId:job.tenant_id,actorId:actor.id,requestId:job.id}
@@ -351,13 +332,13 @@ async function processJob(job:QueueJob){
     report.skuPictures={uploaded:rehosted.size,failed}
   }
   // A picture that did not make it into the album is left off: another shop's picture on a sale value is not accepted.
-  const skuPicture=(url:string|null)=>{const kept=variantImage(url);return kept?(rehosted.get(kept)??null):null}
+  const skuPicture=(url:string|null)=>url?rehosted.get(url)??null:null
   const client=await db.connect()
   let product:Json
   try{
     await client.query('BEGIN')
     const locked=(await client.query('SELECT * FROM collected_products WHERE id=$1 AND tenant_id=$2 FOR UPDATE',[source.id,job.tenant_id])).rows[0]
-    if(!locked||locked.product_id||new Date(locked.updated_at).getTime()!==new Date(job.source_updated_at).getTime())throw new IntegrationError('QUEUE_SOURCE_CHANGED','筛查期间采集商品已变化，本次未发布。',409)
+    if(!locked||locked.product_id||new Date(locked.updated_at).getTime()!==new Date(job.source_updated_at).getTime())throw new IntegrationError('QUEUE_SOURCE_CHANGED','处理期间采集商品已变化，本次未发布。',409)
     const description=`<p>${escapeHtml(source.title)}</p>${images.details.map(url=>`<p><img src="${escapeHtml(url)}" alt="商品详情"></p>`).join('')}`
     const price=variants.length?Math.min(...variants.map(v=>Number(v.price))):quantityQuote(source).price
     product=(await client.query(`INSERT INTO products(tenant_id,sku,name,category,description,specifications,base_price,base_currency,status,images,detail_images)VALUES($1,$2,$3,$4,$5,$6,$7,'CNY','active',$8,$9) RETURNING *`,[job.tenant_id,sourceSku(source),source.title.slice(0,200),source.category_path?.slice(0,120)||null,description,JSON.stringify(source.attributes||{}),price,JSON.stringify([...new Set([images.main,...images.gallery])]),JSON.stringify(images.details)])).rows[0]
@@ -372,7 +353,7 @@ async function processJob(job:QueueJob){
     await client.query('COMMIT')
   }catch(error){await client.query('ROLLBACK');if((error as {code?:string}).code==='23505')throw new IntegrationError('QUEUE_SKU_CONFLICT','来源商品货号已存在，请人工核对重复商品。',409);throw error}finally{client.release()}
   const draft=await createDraftFromProduct({tenantId:job.tenant_id,actorId:job.actor_id,requestId:job.id,connectionId:job.connection_id,product,catId:String(source.source_category_id),scene:'cbu',reuse:true,quantityPricing:!variants.length})
-  await publishThroughAgent(job,draft,actor,report,Boolean(report.imagesUnchecked))
+  await publishThroughAgent(job,draft,actor,report)
 }
 
 export async function runClaimedCollectionQueueJob(id:string,workerId:string){
@@ -419,19 +400,31 @@ export async function recoverCollectionQueue(tenantId?:string){
  */
 export async function resumeImageBlockedJobs(tenantId?:string){
   const albumResumed=await resumeMissingAlbumJobs(tenantId)
-  // Retry this precise former host-policy rejection once. All URLs are still validated by the normal pipeline.
-  const hostResumed=(await db.query(`WITH resumed AS (
-    UPDATE integration_1688_collection_queue_jobs j SET status='queued',attempts=0,available_at=now(),source_updated_at=p.updated_at,
-      message='阿里详情图片域名规则已更新，重新核对后继续上架。',worker_id=NULL,lease_until=NULL,updated_at=now(),
-      report=(j.report-'imageWaitSince'-'uploadRounds')||'{"gviewHostRecovery":true}'::jsonb
-    FROM collected_products p,collection_listing_shops shop
-    WHERE p.id=j.collected_product_id AND p.tenant_id=j.tenant_id AND p.product_id IS NULL
-      AND shop.connection_id=j.connection_id AND shop.tenant_id=j.tenant_id
-      AND ($1::uuid IS NULL OR j.tenant_id=$1) AND j.status IN ('blocked','failed') AND j.phase='screening'
-      AND j.product_id IS NULL AND j.draft_id IS NULL AND coalesce(j.report->>'gviewHostRecovery','false')<>'true'
-      AND j.message='自动检测仅接受阿里商品图片地址，被拦截的域名：gview.alicdn.com。请先上传到店铺相册。'
-    RETURNING j.collected_product_id
-  ) UPDATE collected_products p SET processing_status='ai_processing' FROM resumed r WHERE p.id=r.collected_product_id RETURNING p.id`,[tenantId??null])).rows.length
+  // The old domain rejection happened before submission, sometimes after the draft was created.
+  const hostResumed=(await db.query(`WITH sources AS MATERIALIZED (
+    SELECT p.id,p.updated_at,j.id AS job_id,j.updated_at AS job_updated_at
+    FROM integration_1688_collection_queue_jobs j
+    JOIN collected_products p ON p.id=j.collected_product_id AND p.tenant_id=j.tenant_id
+    JOIN collection_listing_shops shop ON shop.connection_id=j.connection_id AND shop.tenant_id=j.tenant_id
+    LEFT JOIN integration_1688_publish_drafts d ON d.id=j.draft_id AND d.tenant_id=j.tenant_id
+      AND d.connection_id=j.connection_id AND d.product_id=j.product_id
+    WHERE ($1::uuid IS NULL OR j.tenant_id=$1) AND j.status IN ('blocked','failed')
+      AND j.report->>'imageHostResumed' IS DISTINCT FROM 'true'
+      AND j.message LIKE '自动检测仅接受阿里商品图片地址，被拦截的域名：%。请先上传到店铺相册。%'
+      AND ((j.phase='screening' AND j.product_id IS NULL AND j.draft_id IS NULL AND p.product_id IS NULL)
+        OR (p.product_id=d.product_id AND d.status IN ('draft','failed') AND d.offer_id IS NULL
+          AND NOT EXISTS(SELECT 1 FROM integration_1688_agent_jobs a WHERE a.draft_id=d.id
+            AND a.status IN ('analyzing','publishing','unknown','published'))))
+    ORDER BY p.id FOR UPDATE OF p
+  ), resumed AS (
+    UPDATE integration_1688_collection_queue_jobs j SET status='queued',phase='screening',attempts=0,
+      available_at=now(),source_updated_at=p.updated_at,message='已取消自动上架图片域名限制，重新入队。',
+      worker_id=NULL,lease_until=NULL,updated_at=now(),
+      report=(j.report-'imageWaitSince'-'uploadRounds'-'skuImageSample')||'{"imageHostResumed":true}'::jsonb
+    FROM sources p WHERE j.id=p.job_id AND j.updated_at=p.job_updated_at AND j.status IN ('blocked','failed')
+    RETURNING j.collected_product_id,j.tenant_id
+  ) UPDATE collected_products p SET processing_status='ai_processing' FROM resumed r
+    WHERE p.id=r.collected_product_id AND p.tenant_id=r.tenant_id RETURNING p.id`,[tenantId??null])).rows.length
   const rows=(await db.query(`UPDATE integration_1688_collection_queue_jobs j SET status='queued',phase='screening',attempts=0,available_at=now(),source_updated_at=p.updated_at,
       message='AI 图片已处理完，自动核对后继续上架。',worker_id=NULL,lease_until=NULL,updated_at=now(),
       report=(j.report-'imageWaitSince'-'uploadRounds'-'storageRevivals')||jsonb_build_object('autoResumes',coalesce((j.report->>'autoResumes')::int,0)+1)

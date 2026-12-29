@@ -1,4 +1,5 @@
 import PurchaseHistoryPanel from './PurchaseHistoryPanel'
+import CatalogPhotos from './CatalogPhotos'
 import ListingAttributeReview from './ListingAttributeReview'
 import { useCallback, useEffect, useState } from 'react'
 import { ExternalLink, LoaderCircle, Plus, X } from 'lucide-react'
@@ -43,6 +44,7 @@ export default function CatalogDetail({ user, listingId, close, changed, openPla
       {error && <div className="form-error" role="alert">{error}</div>}
       {!detail && !error && <div className="shop-empty"><LoaderCircle size={24} className="spin" /></div>}
       {l && <>
+        <CatalogPhotos kind="listing" id={listingId} editable={canEdit} changed={()=>changed()}/>
         <section className="attr-section" aria-label="平台信息">
           <div className="attr-head"><div><p className="kicker">1688 · 同步于 {new Date(l.synced_at).toLocaleString('zh-CN')}</p><h3>平台信息</h3></div>
             <div className="attr-actions"><a className="catalog-link" href={`https://detail.1688.com/offer/${l.offer_id}.html`} target="_blank" rel="noreferrer"><ExternalLink size={14} />在 1688 查看</a>{openPlatform && <button type="button" onClick={openPlatform}>库存与平台操作</button>}</div></div>

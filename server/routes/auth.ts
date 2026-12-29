@@ -17,6 +17,16 @@ type LoginUser = {
 }
 
 export async function authRoutes(app: FastifyInstance) {
+  // The marketplace can open its registered entry with a code and no CRM-issued state.
+  // This entry is navigation only. Login and shop authorization use the normal CRM flows.
+  app.get('/1688/marketplace', { logLevel: 'warn' }, async (_request, reply) => {
+    const landing = new URL('/#/home/overview', config.CORS_ORIGIN)
+    return reply
+      .header('Cache-Control', 'no-store')
+      .header('Referrer-Policy', 'no-referrer')
+      .redirect(landing.href)
+  })
+
   app.post('/login', async (request, reply) => {
     const input = loginSchema.safeParse(request.body)
     if (!input.success) return reply.code(400).send({ error: 'VALIDATION_ERROR', details: input.error.flatten() })

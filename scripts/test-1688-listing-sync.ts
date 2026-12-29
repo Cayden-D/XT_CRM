@@ -4,6 +4,7 @@ import { buildApp } from '../server/app.js'
 import { db } from '../server/db.js'
 import { saveConnection } from '../server/integrations/1688.js'
 import { platformTime } from '../server/routes/1688.js'
+import { runListingSyncPage, scheduleListingSync } from '../server/integrations/1688-listing-sync.js'
 
 // 平台商品 incremental sync against a mocked alibaba.product.list.get that honours startModifyTime/endModifyTime,
 // ID order and 20-per-page paging like the platform.
@@ -13,14 +14,16 @@ const shop = new Map<string, { productID: string; subject: string; status: strin
 for (let i = 1; i <= 25; i++) shop.set(String(1000 + i), { productID: String(1000 + i), subject: `商品 ${i}`, status: 'published', modified: Date.now() - DAY })
 const parse = (value: string) => { const m = value.match(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d{3})\+0800$/)!; return Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}.${m[7]}+08:00`) }
 const calls: Record<string, string>[] = []
-let beforePage: ((pageNo: number) => void) | null = null
+let beforePage: ((pageNo: number) => void | Promise<void>) | null = null
+let failures = 0
 globalThis.fetch = async (input, init) => {
   const url = String(input)
   assert.ok(url.includes('alibaba.product.list.get'), `unexpected ${url}`)
   const p = Object.fromEntries((init!.body as URLSearchParams).entries())
   calls.push(p)
   const pageNo = Number(p.pageNo)
-  beforePage?.(pageNo)
+  await beforePage?.(pageNo)
+  if (failures > 0) { failures--; throw new TypeError('fixture gateway outage') }
   const from = p.startModifyTime ? parse(p.startModifyTime) : -Infinity, to = p.endModifyTime ? parse(p.endModifyTime) : Infinity
   const matching = [...shop.values()].filter(x => x.modified >= from && x.modified <= to).sort((a, b) => Number(a.productID) - Number(b.productID))
   const resultList = matching.slice((pageNo - 1) * 20, pageNo * 20).map(({ modified, ...x }) => ({ ...x, modifyTime: platformTime(new Date(modified).toISOString()) }))
@@ -87,7 +90,90 @@ try {
   assert.equal((await page({ pageNo: 2, mode: 'incremental', window: { from: null, to: new Date(Date.now() + DAY).toISOString() } })).statusCode, 400)
   assert.equal((await page({ pageNo: 1, mode: 'full' }, tenants[1])).statusCode, 404)
   assert.equal(calls.length, 0)
-  console.log(JSON.stringify({ firstIsFull: 'ok', incrementalWindow: 'ok', idle: 'ok', unstableKeepsWatermark: 'ok', fullPass: 'ok', guards: 'ok' }))
+
+  // Background endpoints return independent of the worker. A second worker cannot repeat an in-flight page.
+  const syncApi = (method: 'GET' | 'POST' | 'PUT', suffix = '', payload?: object, tenant = tenants[0], headers = auth(tenant)) =>
+    app.inject({ method, url: `/api/integrations/1688/listing-sync${suffix}`, headers, ...(payload ? { payload } : {}) })
+  const status = async () => (await syncApi('GET')).json()
+  const job = async () => (await status()).jobs.find((row: {connection_id: string}) => row.connection_id === conn.id)
+  const start = (mode: 'incremental' | 'full') => syncApi('POST', '/jobs', { connectionId: conn.id, mode })
+  const run = () => runListingSyncPage(tenants[0])
+  async function finishBackground() {
+    for (let i = 0; i < 5; i++) {
+      assert.equal(await run(), true)
+      const current = await job()
+      if (current.status === 'completed') return
+      assert.equal(current.status, 'running', current.message)
+    }
+    assert.fail('background sync did not finish within the fixture page limit')
+  }
+  assert.deepEqual((await status()).settings, { enabled: true, time: '03:00' })
+  assert.equal((await syncApi('PUT', '/settings', { enabled: true, time: '25:00' })).statusCode, 400)
+  const reader = {authorization: `Bearer ${app.jwt.sign({sub:actor,tenantId:tenants[0],email:'t',displayName:'t',roles:[],permissions:['integration:read']})}`}
+  assert.equal((await syncApi('PUT', '/settings', { enabled: false, time: '03:00' }, tenants[0], reader)).statusCode, 403)
+  assert.deepEqual((await start('full')).json().data, { queued: 1 })
+  assert.deepEqual((await start('full')).json().data, { queued: 0 })
+  assert.equal(calls.length, 0)
+  assert.equal((await page({ pageNo: 1 })).statusCode, 409)
+  const fullRun = await job()
+  assert.equal(fullRun.status, 'queued')
+  assert.equal((await syncApi('POST', `/jobs/${fullRun.run_id}/cancel`, {}, tenants[1])).statusCode, 409)
+  assert.deepEqual((await syncApi('GET', '', undefined, tenants[1])).json().jobs, [])
+  assert.equal((await syncApi('POST', '/jobs', { connectionId: conn.id }, tenants[1])).statusCode, 404)
+  let release!: () => void
+  let entered!: () => void
+  const inPage = new Promise<void>(resolve => { entered = resolve })
+  const heldPage = new Promise<void>(resolve => { release = resolve })
+  beforePage = async () => { entered(); await heldPage }
+  const working = run()
+  try {
+    await inPage
+    assert.equal(await run(), false)
+    assert.equal(calls.length, 1)
+  } finally { release(); await working; beforePage = null }
+  assert.deepEqual([(await job()).status, (await job()).read_count], ['running', 20])
+  // A new invocation loads the checkpoint from the database. No browser request drives page 2.
+  await run()
+  assert.deepEqual([(await job()).status, (await job()).read_count, calls.map(c => c.pageNo)], ['completed', 25, ['1', '2']])
+
+  const beforeCancel = +(await watermark()).listings_synced_through
+  await start('full')
+  const cancelledRun = (await job()).run_id
+  beforePage = async () => { assert.equal((await syncApi('POST', `/jobs/${cancelledRun}/cancel`, {})).statusCode, 200) }
+  await run(); beforePage = null
+  assert.deepEqual([(await job()).status, (await job()).read_count, +(await watermark()).listings_synced_through], ['cancelled', 0, beforeCancel])
+
+  // The two-hour start window uses Beijing time, including when a late schedule crosses midnight.
+  assert.equal((await syncApi('PUT', '/settings', { enabled: true, time: '23:30' })).statusCode, 200)
+  assert.deepEqual((await status()).settings, { enabled: true, time: '23:30' })
+  const schedule = (iso: string) => scheduleListingSync(new Date(iso), tenants[0])
+  assert.equal(await schedule('2026-12-29T23:29:00+08:00'), 0)
+  assert.equal(await schedule('2026-12-30T00:15:00+08:00'), 1)
+  assert.equal((await job()).trigger, 'scheduled')
+  assert.equal((await job()).mode, 'incremental')
+  failures = 1
+  await run()
+  assert.equal((await job()).status, 'queued')
+  assert.equal(await run(), false, 'a gateway outage backs off')
+  await db.query("UPDATE integration_1688_listing_sync_jobs SET available_at=now() WHERE connection_id=$1", [conn.id])
+  await finishBackground()
+  assert.equal((await job()).status, 'completed')
+  assert.equal(await schedule('2026-12-30T00:45:00+08:00'), 0)
+  await start('incremental'); await finishBackground()
+  assert.equal(await schedule('2026-12-30T01:00:00+08:00'), 0, 'manual sync retains the last scheduled date')
+  assert.equal(await schedule('2026-12-31T01:30:00+08:00'), 0, 'outside the configured start window')
+  assert.equal(await schedule('2026-12-31T01:00:00+08:00'), 1)
+  await finishBackground()
+  await syncApi('PUT', '/settings', { enabled: false, time: '23:30' })
+  assert.equal(await schedule('2027-01-01T00:10:00+08:00'), 0)
+
+  const beforeShift = +(await watermark()).listings_synced_through
+  await start('full'); await run()
+  shop.delete('1001')
+  await run()
+  assert.equal((await job()).status, 'incomplete')
+  assert.equal(+(await watermark()).listings_synced_through, beforeShift)
+  console.log(JSON.stringify({ firstIsFull: 'ok', incrementalWindow: 'ok', idle: 'ok', unstableKeepsWatermark: 'ok', fullPass: 'ok', guards: 'ok', backgroundCheckpoint: 'ok', duplicatePrevention: 'ok', cancelledInFlight: 'ok', scheduleBeijingTime: 'ok', backoff: 'ok' }))
 } finally {
   globalThis.fetch = originalFetch
   for (const id of tenants) { await db.query('DELETE FROM audit_logs WHERE tenant_id=$1', [id]); await db.query('DELETE FROM tenants WHERE id=$1', [id]) }

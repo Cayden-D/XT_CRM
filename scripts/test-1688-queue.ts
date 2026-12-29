@@ -3,9 +3,9 @@ import {randomUUID} from 'node:crypto'
 
 process.env.DASHSCOPE_API_KEY='queue-fixture-key'
 process.env.DASHSCOPE_BASE_URL='https://queue-fixture.invalid/compatible-mode/v1'
-const [{buildApp},{db},{saveConnection},{runClaimedCollectionQueueJob,recoverCollectionQueue},{collectedCategoryDefaults}]=await Promise.all([import('../server/app.js'),import('../server/db.js'),import('../server/integrations/1688.js'),import('../server/integrations/1688-collection-queue.js'),import('../server/integrations/1688-collected-attributes.js')])
+const [{buildApp},{db},{saveConnection},{runClaimedCollectionQueueJob,recoverCollectionQueue,resumeImageBlockedJobs},{collectedCategoryDefaults}]=await Promise.all([import('../server/app.js'),import('../server/db.js'),import('../server/integrations/1688.js'),import('../server/integrations/1688-collection-queue.js'),import('../server/integrations/1688-collected-attributes.js')])
 const app=await buildApp(),originalFetch=globalThis.fetch,tenant=(await db.query('INSERT INTO tenants(name,slug)VALUES($1,$2)RETURNING id',['queue fixture',`queue-${randomUUID()}`])).rows[0].id
-let imageRisk=false,vision=0,text=0,published=0,stopOnAgent=false,stopVision=0,uncertainPublish=false,manySkuSchema=false,quantityOnlySchema=false
+let vision=0,text=0,published=0,stopOnAgent=false,uncertainPublish=false,manySkuSchema=false,quantityOnlySchema=false
 let disableQueue:()=>Promise<void>=async()=>{}
 let globalHome:string|undefined
 const schema={global:{systemParam:{catId:'101'}},data:{title:{fields:{label:'标题',required:true,maxLength:100}},primaryPicture:{fields:{label:'主图',required:true,maxItems:5}},description:{fields:{label:'详情',required:true}},catProp:{fields:{label:'属性',dataSource:[{name:'p-1',propertyId:1,label:'材质',required:true,dataSource:[{value:1,text:'棉'},{value:2,text:'涤纶'}]},{name:'p-2',propertyId:2,label:'功率',required:false,uiType:'input'},{name:'p-3',propertyId:3,label:'风量',required:false,uiType:'input'}]}},priceRange:{fields:{label:'报价',required:true,column:[{name:'pricerange_beginAmount',required:true,uiType:'cbunumber'},{name:'pricerange_price',required:true,uiType:'cbunumber'}]}}}}
@@ -16,9 +16,10 @@ globalThis.fetch=async(input,init)=>{
     const body=JSON.parse(String(init?.body)),content=body.messages.at(-1).content
     if(String(body.messages[0].content).includes('类目属性填写员'))return response({model:'qwen3.8-flash',choices:[{finish_reason:'stop',message:{content:JSON.stringify({fields:[],cannot:[]})}}]})
     if(Array.isArray(content)){
-      vision++;if(stopOnAgent&&++stopVision===2)await disableQueue();const images=content.filter((item:any)=>item.type==='image_url')
-      return response({model:'qwen3.8-flash',choices:[{finish_reason:'stop',message:{content:JSON.stringify({images:images.map((_:unknown,index:number)=>({index,readable:true,companyWatermark:{detected:imageRisk,name:imageRisk?'测试店铺有限公司':'',confidence:imageRisk?0.99:0},famousBrandLogo:{detected:false,name:'',confidence:0}}))})}}]})
+      vision++
+      throw new Error('the collection queue must not request visual screening')
     }
+    if(stopOnAgent){stopOnAgent=false;await disableQueue()}
     text++;return response({model:'qwen3.8-flash',choices:[{finish_reason:'stop',message:{content:JSON.stringify({title:'AI 棉质测试商品',catProp:{},unknown:['风量']})}}]})
   }
   assert.ok(url.startsWith('https://gw.open.1688.com/openapi/'),'unexpected external request')
@@ -26,8 +27,12 @@ globalThis.fetch=async(input,init)=>{
     ...schema,data:{...schema.data,saleProp:{fields:{dataSource:[{name:'p-21',label:'颜色',required:true,customizable:true,supportImg:true}]}}},
   }:quantityOnlySchema?{...schema,data:{...schema.data,quotationType:{fields:{value:{value:'1',text:'按产品规格报价'},dataSource:[{value:'1',text:'按产品规格报价'},{value:'2',text:'按产品数量报价'}]}}}}:schema}})
   if(url.includes('alibaba.new.product.add')){
+    const encoded=new URLSearchParams(String(init?.body)).get('dataBody')
+    const posted=JSON.parse(encoded||'{}'),form=posted.data??posted.formValues
+    if(form.primaryPicture.imageList[0].url==='https://gw.alicdn.com/img/main.jpg'){
+      assert.match(form.description.detailList[0].content,/https:\/\/new-cdn\.example\.com\/detail\.webp/)
+    }
     if(quantityOnlySchema){
-      const encoded=new URLSearchParams(String(init?.body)).get('dataBody'),posted=JSON.parse(encoded||'{}'),form=posted.data??posted.formValues
       assert.equal(String(form.quotationType?.value??form.quotationType),'2','gateway receives quantity pricing')
       assert.equal(Number(form.beginAmount),Number(form.priceRange[0].pricerange_beginAmount),'gateway receives the source minimum order')
     }
@@ -55,7 +60,7 @@ try{
     const client=await db.connect(),workerId=randomUUID()
     try{
       await client.query('BEGIN')
-      const source=(await client.query(`INSERT INTO collected_products(tenant_id,source,source_product_id,source_url,title,main_image_url,gallery_images,detail_images,currency,price_min,price_max,attributes,source_category_id,source_category_attributes,collected_by)VALUES($1,'1688',$2,$3,'棉质测试商品','https://cbu01.alicdn.com/img/main.jpg',$4,$5,'CNY',12,12,$6,$7,$8,$9) RETURNING *`,[tenant,randomUUID(),`https://detail.1688.com/offer/${randomUUID()}.html`,JSON.stringify(['https://cbu01.alicdn.com/img/main.jpg']),JSON.stringify(['https://cbu01.alicdn.com/img/detail.jpg','https://img.alicdn.com/imgextra/i1/2200734520446/detail-extra.jpg']),JSON.stringify({材质:'棉',功率:'120',风量:'详情可咨询客服'}),categoryId,JSON.stringify([{attrName:'材质',attrNameId:'1',attrValue:'棉',attrValueIds:['1']}]),actor.id])).rows[0]
+      const source=(await client.query(`INSERT INTO collected_products(tenant_id,source,source_product_id,source_url,title,main_image_url,gallery_images,detail_images,currency,price_min,price_max,attributes,source_category_id,source_category_attributes,collected_by)VALUES($1,'1688',$2,$3,'棉质测试商品','https://gw.alicdn.com/img/main.jpg',$4,$5,'CNY',12,12,$6,$7,$8,$9) RETURNING *`,[tenant,randomUUID(),`https://detail.1688.com/offer/${randomUUID()}.html`,JSON.stringify(['https://gw.alicdn.com/img/main.jpg']),JSON.stringify(['https://cbu01.alicdn.com/img/detail.jpg','https://new-cdn.example.com/detail.webp']),JSON.stringify({材质:'棉',功率:'120',风量:'详情可咨询客服'}),categoryId,JSON.stringify([{attrName:'材质',attrNameId:'1',attrValue:'棉',attrValueIds:['1']}]),actor.id])).rows[0]
       await client.query(`INSERT INTO collected_product_variants(tenant_id,collected_product_id,position,label,attributes,image_url,price,stock)VALUES($1,$2,0,'红色',$3,'https://cbu01.alicdn.com/img/variant.jpg',12,$4)`,[tenant,source.id,JSON.stringify({颜色:'红色'}),stock])
       const job=(await client.query("UPDATE integration_1688_collection_queue_jobs SET status='processing',worker_id=$2,lease_until=now()+interval '1 hour',attempts=1 WHERE collected_product_id=$1 RETURNING *",[source.id,workerId])).rows[0]
       assert.ok(job,'collection trigger must enqueue in the same transaction')
@@ -69,6 +74,8 @@ try{
   assert.equal(await runClaimedCollectionQueueJob(clean.job.id,clean.workerId),true)
   const completed=(await db.query('SELECT * FROM integration_1688_collection_queue_jobs WHERE id=$1',[clean.job.id])).rows[0]
   assert.equal(completed.status,'published');assert.ok(completed.product_id);assert.ok(completed.draft_id);assert.equal(published,1)
+  assert.equal(completed.report.imagesUnchecked,true)
+  assert.equal(completed.report.agentReport.imagesUnchecked,true)
   const draft=(await db.query('SELECT * FROM integration_1688_publish_drafts WHERE id=$1',[completed.draft_id])).rows[0]
   assert.equal(draft.data_body.formValues.title,'AI 棉质测试商品')
   assert.ok(draft.data_body.formValues.description.detailList[0].content.includes('shop-company-tail.jpg'),'automatic queue appends only its own shop detail template')
@@ -77,12 +84,15 @@ try{
   assert.equal(draft.data_body.formValues.catProp['p-2'],'120')
   assert.equal(draft.data_body.formValues.catProp['p-3'],undefined)
   assert.match(draft.data_body.formValues.description.detailList[0].content,/detail.jpg/)
-  imageRisk=true;const risky=await fixture(7);await runClaimedCollectionQueueJob(risky.job.id,risky.workerId)
-  const blocked=(await db.query('SELECT status,product_id,message FROM integration_1688_collection_queue_jobs WHERE id=$1',[risky.job.id])).rows[0]
-  assert.equal(blocked.status,'blocked');assert.equal(blocked.product_id,null);assert.match(blocked.message,/水印/);assert.equal(published,1)
-  imageRisk=false;const missing=await fixture(null);const seenVision=vision;await runClaimedCollectionQueueJob(missing.job.id,missing.workerId)
+  const invalidImage=await fixture(7)
+  await db.query("UPDATE collected_products SET detail_images='[\"javascript:alert(1)\"]' WHERE id=$1",[invalidImage.source.id])
+  await db.query('UPDATE integration_1688_collection_queue_jobs j SET source_updated_at=p.updated_at FROM collected_products p WHERE p.id=j.collected_product_id AND j.id=$1',[invalidImage.job.id])
+  await runClaimedCollectionQueueJob(invalidImage.job.id,invalidImage.workerId)
+  const blocked=(await db.query('SELECT status,product_id,message FROM integration_1688_collection_queue_jobs WHERE id=$1',[invalidImage.job.id])).rows[0]
+  assert.equal(blocked.status,'blocked');assert.equal(blocked.product_id,null);assert.match(blocked.message,/图片地址无效/);assert.equal(published,1)
+  const missing=await fixture(null);await runClaimedCollectionQueueJob(missing.job.id,missing.workerId)
   const incomplete=(await db.query('SELECT status,message FROM integration_1688_collection_queue_jobs WHERE id=$1',[missing.job.id])).rows[0]
-  assert.equal(incomplete.status,'blocked');assert.match(incomplete.message,/库存/);assert.equal(vision,seenVision);assert.equal(published,1)
+  assert.equal(incomplete.status,'blocked');assert.match(incomplete.message,/库存/);assert.equal(published,1)
   const uncategorized=await fixture(7,null);await runClaimedCollectionQueueJob(uncategorized.job.id,uncategorized.workerId)
   assert.match((await db.query('SELECT message FROM integration_1688_collection_queue_jobs WHERE id=$1',[uncategorized.job.id])).rows[0].message,/类目 ID 缺失/)
   await db.query("UPDATE collected_products SET source_category_id='101',updated_at=now()+interval '1 second' WHERE id=$1",[uncategorized.source.id])
@@ -101,7 +111,7 @@ try{
   assert.equal((await db.query('SELECT status FROM integration_1688_collection_queue_jobs WHERE id=$1',[retryable.job.id])).rows[0].status,'cancelled')
   assert.equal((await request('PUT',`/connections/${connection.id}/agent-queue-settings`,{enabled:true,revision:2,confirmed:true})).statusCode,200)
   stopOnAgent=true;const stopped=await fixture(7);await runClaimedCollectionQueueJob(stopped.job.id,stopped.workerId)
-  const halted=(await db.query('SELECT status,message FROM integration_1688_collection_queue_jobs WHERE id=$1',[stopped.job.id])).rows[0]
+  const halted=(await db.query('SELECT status,message,draft_id,product_id FROM integration_1688_collection_queue_jobs WHERE id=$1',[stopped.job.id])).rows[0]
   assert.equal(halted.status,'blocked');assert.match(halted.message,/队列已停用/);assert.equal(published,1)
   stopOnAgent=false
   assert.equal((await request('PUT',`/connections/${connection.id}/agent-queue-settings`,{enabled:true,revision:4,confirmed:true})).statusCode,200)
@@ -109,6 +119,19 @@ try{
   assert.equal((await db.query('SELECT status FROM integration_1688_collection_queue_jobs WHERE id=$1',[uncertain.job.id])).rows[0].status,'unknown')
   assert.equal(await runClaimedCollectionQueueJob(uncertain.job.id,uncertain.workerId),false)
   assert.equal(published,2)
+  const legacyDomainMessage='自动检测仅接受阿里商品图片地址，被拦截的域名：gw.alicdn.com。请先上传到店铺相册。'
+  await db.query('UPDATE integration_1688_collection_queue_jobs SET message=$1 WHERE id=ANY($2::uuid[])',[legacyDomainMessage,[stopped.job.id,uncertain.job.id]])
+  assert.equal(await resumeImageBlockedJobs(tenant),1,'resume the unsubmitted draft only')
+  assert.equal(await resumeImageBlockedJobs(tenant),0)
+  assert.equal((await db.query('SELECT status FROM integration_1688_collection_queue_jobs WHERE id=$1',[uncertain.job.id])).rows[0].status,'unknown')
+  const resumeWorker=randomUUID()
+  await db.query("UPDATE integration_1688_collection_queue_jobs SET status='processing',worker_id=$2,lease_until=now()+interval '1 minute' WHERE id=$1 AND status='queued'",[stopped.job.id,resumeWorker])
+  uncertainPublish=false
+  await runClaimedCollectionQueueJob(stopped.job.id,resumeWorker)
+  const continued=(await db.query('SELECT status,message,draft_id,product_id FROM integration_1688_collection_queue_jobs WHERE id=$1',[stopped.job.id])).rows[0]
+  assert.equal(continued.status,'published',continued.message)
+  assert.equal(continued.draft_id,halted.draft_id)
+  assert.equal(continued.product_id,halted.product_id)
   const firstPage=(await request('GET','/agent/queue?page=1&pageSize=2')).json().data
   const secondPage=(await request('GET','/agent/queue?page=2&pageSize=2')).json().data
   assert.ok(firstPage.total>2);assert.equal(firstPage.jobs.length,2);assert.equal(secondPage.page,2)
@@ -231,9 +254,8 @@ try{
   await runClaimedCollectionQueueJob(many.job.id,many.workerId)
   const sampled=(await db.query('SELECT status,message,report,draft_id FROM integration_1688_collection_queue_jobs WHERE id=$1',[many.job.id])).rows[0]
   assert.equal(sampled.status,'published',sampled.message)
-  assert.deepEqual(sampled.report.skuImageSample,{checked:37,total:46})
-  assert.equal(sampled.report.images.length,40)
-  assert.match(sampled.message,/来源 SKU 图片抽查 37\/46 张/)
+  assert.equal(sampled.report.skuImageSample,undefined)
+  assert.equal(sampled.report.images.length,0)
   const fullSkuDraft=(await db.query('SELECT data_body FROM integration_1688_publish_drafts WHERE id=$1',[sampled.draft_id])).rows[0]
   assert.equal(fullSkuDraft.data_body.formValues.skuTable.length,46)
   // A system administrator keeps their real identity when queuing work in another workspace.
@@ -251,5 +273,6 @@ try{
   await runClaimedCollectionQueueJob(withdrawn.job.id,withdrawn.workerId)
   assert.equal((await db.query('SELECT status FROM integration_1688_collection_queue_jobs WHERE id=$1',[withdrawn.job.id])).rows[0].status,'blocked')
   assert.equal(published,beforeWithdrawal)
-  console.log(JSON.stringify({queueDefaultOff:'ok',multipleTargets:'ok',selectedShop:'ok',adjustedQuotes:'ok',quantityOnlyQuotes:'ok',singlePrice:'ok',noInventedSkuOrStock:'ok',legacyQuantityRetry:'ok',missingAndAmbiguousPriceBlocked:'ok',saveOnly:'ok',transactionalEnqueue:'ok',categoryDefaults:'ok',categoryRecollect:'ok',imageScreening:'ok',safePublish:'ok',watermarkBlocked:'ok',missingStockBlocked:'ok',expiredLeaseNoRetry:'ok',safeScreeningRetry:'ok',disableCancelsQueued:'ok',stopBeforePublish:'ok',platformUnknownNoRetry:'ok',mockGatewayPublishCalls:published,livePlatformWrites:0,textCalls:text,visionCalls:vision}))
+  assert.equal(vision,0)
+  console.log(JSON.stringify({queueDefaultOff:'ok',multipleTargets:'ok',selectedShop:'ok',adjustedQuotes:'ok',quantityOnlyQuotes:'ok',singlePrice:'ok',noInventedSkuOrStock:'ok',legacyQuantityRetry:'ok',missingAndAmbiguousPriceBlocked:'ok',saveOnly:'ok',transactionalEnqueue:'ok',categoryDefaults:'ok',categoryRecollect:'ok',newImageHosts:'ok',draftResumed:'ok',invalidImageUrlBlocked:'ok',missingStockBlocked:'ok',expiredLeaseNoRetry:'ok',safeScreeningRetry:'ok',disableCancelsQueued:'ok',stopBeforePublish:'ok',platformUnknownNoRetry:'ok',mockGatewayPublishCalls:published,livePlatformWrites:0,textCalls:text,visionCalls:vision}))
 }finally{globalThis.fetch=originalFetch;await db.query('DELETE FROM audit_logs WHERE tenant_id=$1',[tenant]);await db.query('DELETE FROM tenants WHERE id=$1',[tenant]);if(globalHome)await db.query('DELETE FROM tenants WHERE id=$1',[globalHome]);await app.close();await db.end()}

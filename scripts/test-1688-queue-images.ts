@@ -53,8 +53,12 @@ globalThis.fetch = async (input, init) => {
       assert.ok(content[1].image_url.url.startsWith('https://images.example.com/'))
       const attempt = (skuChecks.get(original) ?? 0) + 1; skuChecks.set(original, attempt)
       if (original.includes('sku-mark') && attempt === 1) return new Response('{}', {status:500})
-      const sameProduct = !skuAlwaysMismatch && !(original.includes('sku-white') && attempt === 1)
-      return reply({ choices:[{finish_reason:'stop',message:{content:JSON.stringify({sameProduct,textAccurate:true,presentationChanged:true,reason:sameProduct?'商品和规格一致':'商品颜色发生变化'})}}] })
+      const sameProduct = !skuAlwaysMismatch
+      const viewpoint = original.includes('sku-white') && attempt === 1
+        ? 'unchanged'
+        : original.includes('sku-mark') ? 'limited' : 'changed'
+      const reason = !sameProduct ? '商品颜色发生变化' : viewpoint === 'unchanged' ? '只调整了背景，商品视角没变' : '商品和规格一致'
+      return reply({ choices:[{finish_reason:'stop',message:{content:JSON.stringify({sameProduct,textAccurate:true,viewpoint,presentationChanged:viewpoint!=='changed',reason})}}] })
     }
     if (Array.isArray(content) && String(body.messages[0].content).includes('视觉检查器')) {
       visionCalls++
@@ -161,10 +165,18 @@ try {
   assert.equal(submits, 0, 'no picture generated without credits')
   await db.query('UPDATE team_ai_settings SET credits=1000 WHERE owner_user_id=$1', [actor])
 
-  // Image processing off: the old behaviour, with a hint.
+  // Turning off image generation submits the original pictures without a screening call.
   await imageSettings(false)
-  const off = await run(await collect())
-  assert.equal(off.status, 'blocked'); assert.match(off.message, /开启.*AI 图片自动处理/)
+  const offSource = await collect()
+  await db.query('UPDATE collected_product_variants SET image_url=NULL WHERE collected_product_id=$1',[offSource])
+  publishOfferId='989999'
+  const off = await run(offSource)
+  assert.equal(off.status, 'published', off.message)
+  assert.equal(off.report.agentReport.imagesUnchecked,true)
+  assert.equal(published.formValues.primaryPicture.imageList[0].url,cdn('main-mark'))
+  assert.equal(visionCalls,0)
+  assert.equal(submits,0)
+  publishOfferId='990001'
 
   // On: eight new pictures are generated (five main, three detail) without screening, with the frame on the first.
   await imageSettings(true)
@@ -232,8 +244,8 @@ try {
   assert.equal(await resumeImageBlockedJobs(tenant), 0, 'an album capacity error waits for a verified rollover or an explicit retry')
   assert.equal((await retry([sourceId], token(['collection:read']))).statusCode, 403)
   const missing = randomUUID()
-  const queued = await retry([sourceId, off.collected_product_id, missing, sourceId])
-  assert.deepEqual(queued.json().data, { queued: [sourceId, off.collected_product_id], skipped: [missing] })
+  const queued = await retry([sourceId, poor.collected_product_id, offSource, missing, sourceId])
+  assert.deepEqual(queued.json().data, { queued: [sourceId, poor.collected_product_id], skipped: [offSource, missing] })
   // An upload that times out three times in a row: the job waits for another round instead of stopping.
   uploadFailures = 3
   state = await run(sourceId)
@@ -438,16 +450,17 @@ try {
   const skuAssets=(await db.query("SELECT * FROM image_assets WHERE collected_product_id=$1 AND operation='sku_restyle' ORDER BY source_url",[skuSource])).rows
   assert.equal(skuAssets.length,2)
   assert.ok(skuAssets.every(a=>a.status==='completed'))
+  assert.ok(skuAssets.every(a=>a.options.skuRestyleVersion==='2'))
   assert.ok(skuAssets.every(a=>a.options.brand===undefined&&a.options.heroFrame===undefined))
   const black=skuAssets.find(a=>a.source_url===cdn('sku-mark')),white=skuAssets.find(a=>a.source_url===cdn('sku-white'))
-  assert.deepEqual([black.attempts,white.attempts],[1,2],'check outage reuses the paid task; a changed product regenerates only that SKU')
+  assert.deepEqual([black.attempts,white.attempts],[1,2],'check outage reuses the paid task; a missing angle change regenerates only that SKU')
   assert.deepEqual(black.options.skuVariantIds.slice().sort(),[originalSkuRows[0].id,originalSkuRows[2].id].sort())
   assert.deepEqual(white.options.skuVariantIds,[originalSkuRows[1].id])
   assert.equal(submits-beforeSkuSubmits,11,'eight main/detail plus two SKU originals plus one rejected SKU retry')
   const skuSubmissions=submissions.slice(beforeSkuSubmits).filter(s=>s.body.prompt.includes('对这张 SKU 原图做轻量编辑'))
   assert.equal(skuSubmissions.length,3)
   assert.ok(skuSubmissions.every(s=>s.body.image_urls.length===1&&[cdn('sku-mark'),cdn('sku-white')].includes(s.body.image_urls[0])))
-  assert.ok(skuSubmissions.every(s=>/不换款、不改色/.test(s.body.prompt)&&/不新增参数/.test(s.body.prompt)))
+  assert.ok(skuSubmissions.every(s=>/另一个合适的机位/.test(s.body.prompt)&&/不换款、不改色/.test(s.body.prompt)&&/不新增参数/.test(s.body.prompt)))
   skuUploadFailures=3
   const beforeSkuUpload=albumUploads
   const uploadingSku=await run(skuSource)
@@ -497,13 +510,22 @@ try {
   assert.ok((await db.query("SELECT bool_and(status='completed' AND attempts=1) AS ok FROM image_assets WHERE collected_product_id=$1 AND operation<>'sku_restyle'",[mismatchedSource])).rows[0].ok)
 
   const {verifySkuRestyle}=await import('../server/integrations/sku-image-restyle.js')
-  const validCheck={sameProduct:true,textAccurate:true,presentationChanged:true,reason:'一致'}
-  for(const field of ['sameProduct','textAccurate','presentationChanged']){
+  const verify=(version?:string)=>verifySkuRestyle(cdn('sku-validation'),'https://images.example.com/result.png','qwen3.8-flash',version)
+  const validCheck={sameProduct:true,textAccurate:true,viewpoint:'changed',presentationChanged:false,reason:'一致'}
+  skuCheckOverride=validCheck
+  await verify()
+  for(const field of ['sameProduct','textAccurate']){
     skuCheckOverride={...validCheck,[field]:false}
-    await assert.rejects(verifySkuRestyle(cdn('sku-validation'),'https://images.example.com/result.png','qwen3.8-flash'),(e:any)=>e.code==='SKU_IMAGE_MISMATCH')
+    await assert.rejects(verify(),(e:any)=>e.code==='SKU_IMAGE_MISMATCH')
   }
-  skuCheckOverride={sameProduct:'yes'}
-  await assert.rejects(verifySkuRestyle(cdn('sku-validation'),'https://images.example.com/result.png','qwen3.8-flash'),(e:any)=>e.code==='SKU_IMAGE_CHECK_FAILED','malformed model replies cannot approve a SKU image')
+  skuCheckOverride={...validCheck,viewpoint:'limited'}
+  await assert.rejects(verify(),(e:any)=>e.code==='SKU_IMAGE_MISMATCH','a limited reference still needs a visible layout change')
+  const legacyCheck={sameProduct:true,textAccurate:true,presentationChanged:true,reason:'背景布局已调整'}
+  skuCheckOverride=legacyCheck
+  await verify('1')
+  await assert.rejects(verify(),(e:any)=>e.code==='SKU_IMAGE_CHECK_FAILED','missing viewpoint cannot approve a new task')
+  skuCheckOverride={...validCheck,viewpoint:'rotated'}
+  await assert.rejects(verify(),(e:any)=>e.code==='SKU_IMAGE_CHECK_FAILED','malformed model replies cannot approve a SKU image')
   skuCheckOverride=undefined
 
   // Editing SKU identity during the album upload cannot apply a stale picture-to-variant mapping.
@@ -529,9 +551,11 @@ try {
   // Initial creation can time out and uploads can return 11. Keep the generated batch and wait within a fixed budget.
   await setSkuRestyle(false)
   const initialSource=await collect(connection.id),initialSubmits=submits
-  await db.query('UPDATE collected_products SET detail_images=$2 WHERE id=$1',[initialSource,JSON.stringify(['https://gview.alicdn.com/17373642317481/1.0.0/img/17449618423283.png'])])
+  const newReference='https://new-cdn.example.com/new-main.webp'
+  await db.query('UPDATE collected_products SET detail_images=$2,main_image_url=$3 WHERE id=$1',[initialSource,JSON.stringify(['https://gw.alicdn.com/img/detail.png']),newReference])
   await db.query('UPDATE integration_1688_collection_queue_jobs j SET source_updated_at=p.updated_at FROM collected_products p WHERE j.collected_product_id=p.id AND p.id=$1',[initialSource])
   const initialBatch=(await run(initialSource)).report.imageBatch
+  assert.equal((await db.query("SELECT reference_urls FROM image_assets WHERE batch_id=$1 AND operation='suite_hero'",[initialBatch])).rows[0].reference_urls[0],newReference)
   for(let i=0;i<5;i++)await drain()
   const initialBalance=Number((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1',[actor])).rows[0].credits)
   await db.query('DELETE FROM integration_1688_album_settings WHERE connection_id=$1',[connection.id])
@@ -576,7 +600,7 @@ try {
   const freshBatch=(await run(recollectedSource)).report.imageBatch
   assert.ok(freshBatch);assert.notEqual(freshBatch,originalBatch,'only a current collection snapshot can reuse its images')
 
-  console.log(JSON.stringify({ offKeepsBlocking: 'ok', generatesEight: 'ok', shopTemplates: 'ok', albumFailureStops: 'ok', albumCreatedOnce: 'ok', albumFoundByName: 'ok', albumRolloverRecovery: 'ok', albumInitializationRetry: 'ok', missingAlbumQueueRecovery: 'ok', gviewDetails: 'ok', retryReusesBatch: 'ok', recollectionStartsNewBatch: 'ok', publishedUnchecked: 'ok', skuAsCollected: 'ok', skuRestyle: 'ok', skuMapping: 'ok', skuConsistencyRetry: 'ok', skuUploadResume: 'ok', skuPolicySnapshot: 'ok', skuLimit: 'ok', heroCopy: 'ok', sourcePackage: 'ok', generationRetried: 'ok', retryContinuesListing: 'ok', uploadRetried: 'ok', ossSavedAgain: 'ok', creditsChecked: 'ok', creditsCharged: 'ok', autoResume: 'ok', livePlatformWrites: 0 }))
+  console.log(JSON.stringify({ originalsPublishedUnchecked: 'ok', generatesEight: 'ok', shopTemplates: 'ok', albumFailureStops: 'ok', albumCreatedOnce: 'ok', albumFoundByName: 'ok', albumRolloverRecovery: 'ok', albumInitializationRetry: 'ok', missingAlbumQueueRecovery: 'ok', newCdnReferences: 'ok', retryReusesBatch: 'ok', recollectionStartsNewBatch: 'ok', publishedUnchecked: 'ok', skuAsCollected: 'ok', skuRestyle: 'ok', skuMapping: 'ok', skuConsistencyRetry: 'ok', skuUploadResume: 'ok', skuPolicySnapshot: 'ok', skuLimit: 'ok', heroCopy: 'ok', sourcePackage: 'ok', generationRetried: 'ok', retryContinuesListing: 'ok', uploadRetried: 'ok', ossSavedAgain: 'ok', creditsChecked: 'ok', creditsCharged: 'ok', autoResume: 'ok', livePlatformWrites: 0 }))
 } finally {
   globalThis.fetch = originalFetch
   Object.assign(OSS.prototype, originalOss)

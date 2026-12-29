@@ -170,10 +170,10 @@ try {
   assert.equal((await job(unknown)).status, 'unknown')
 
   const host = await pause(fresh.id, {}, hostMessage), foreignHost = await pause(foreignShop.id, {}, hostMessage, otherCtx)
-  const unsupported = await pause(fresh.id, {}, hostMessage.replace('gview.alicdn.com', 'gview.alicdn.com.evil.example'))
-  assert.equal(await queue.resumeImageBlockedJobs(ctx.tenantId), 1)
-  assert.equal((await job(host)).report.gviewHostRecovery, true)
-  assert.equal((await job(foreignHost)).status, 'blocked'); assert.equal((await job(unsupported)).status, 'blocked')
+  const otherHost = await pause(fresh.id, {}, hostMessage.replace('gview.alicdn.com', 'gw.alicdn.com'))
+  assert.equal(await queue.resumeImageBlockedJobs(ctx.tenantId), 2)
+  assert.equal((await job(host)).report.imageHostResumed, true)
+  assert.equal((await job(foreignHost)).status, 'blocked'); assert.equal((await job(otherHost)).status, 'queued')
   await db.query("UPDATE integration_1688_collection_queue_jobs SET status='blocked',message=$2 WHERE collected_product_id=$1", [host, hostMessage])
   assert.equal(await queue.resumeImageBlockedJobs(ctx.tenantId), 0, 'host-policy recovery runs only once')
 

@@ -1,0 +1,46 @@
+.listing-sync-panel {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface, #fff);
+  min-width: 0;
+}
+.listing-sync-settings,
+.listing-sync-time {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.listing-sync-time input {
+  font: inherit;
+  color: inherit;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.listing-sync-help,
+.listing-sync-jobs span {
+  font-size: 13px;
+  color: var(--muted, #51647b);
+}
+.listing-sync-jobs {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+}
+.listing-sync-jobs li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.listing-sync-jobs li > div {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+.listing-sync-jobs button { flex-shrink: 0; }

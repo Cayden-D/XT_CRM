@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { requirePermission } from '../auth.js'
 import { db } from '../db.js'
+import { catalogCoverUrls } from '../integrations/catalog-photos.js'
 
 /**
  * 产品目录: the shop's offers as last synced from the 1688 product app (integration_1688_listings), with price, stock and
@@ -48,7 +49,7 @@ export async function queryCatalog(tenantId: string, q: z.infer<typeof catalogLi
         SELECT i->>'productId' AS offer_id,sum(coalesce((i->>'quantity')::numeric,0))::float AS quantity,sum(coalesce((i->>'amount')::numeric,0))::float AS amount,count(DISTINCT o.order_id)::int AS orders
         FROM perf_orders o CROSS JOIN LATERAL jsonb_array_elements(o.items) i
         WHERE o.tenant_id=$1 AND o.paid_at>=now()-interval '30 days' GROUP BY 1)
-      SELECT l.id,l.connection_id,c.display_name AS shop,l.offer_id,l.title,l.status,l.image_url,l.synced_at,l.product_id,p.sku AS product_sku,p.name AS product_name,
+      SELECT l.id,l.connection_id,c.display_name AS shop,l.offer_id,l.title,l.status,l.image_url,l.synced_at,l.product_id,p.sku AS product_sku,p.name AS product_name,CASE WHEN p.deleted_at IS NULL AND p.tenant_id=l.tenant_id THEN p.id END AS catalog_product_id,
         (SELECT pm.package_weight_g FROM product_measurements pm WHERE pm.product_id=l.product_id AND pm.variant_id IS NULL) AS package_weight_g,
         l.snapshot->>'categoryName' AS category,l.snapshot->>'productCargoNumber' AS cargo_number,l.snapshot->'saleInfo'->>'unit' AS unit,
         l.snapshot->>'lastUpdateTime' AS updated_on_platform,l.snapshot->>'expireTime' AS expires_on_platform,
@@ -65,7 +66,9 @@ export async function queryCatalog(tenantId: string, q: z.infer<typeof catalogLi
         count(*) FILTER (WHERE ${groups.other})::int AS other FROM integration_1688_listings l WHERE ${where.join(' AND ')}`, values)).rows[0]
     const shops = (await db.query(`SELECT c.id,c.display_name,c.status,max(l.synced_at) AS synced_at,c.listings_synced_through FROM integration_1688_connections c LEFT JOIN integration_1688_listings l ON l.connection_id=c.id
       WHERE c.tenant_id=$1 GROUP BY c.id ORDER BY c.created_at`, [tenantId])).rows
-    return { data: rows, total: facets[q.group], page: q.page, pageSize: q.pageSize, facets, shops, categories }
+    const covers = await catalogCoverUrls(tenantId, rows.map(row => ({key:row.id,product_id:row.catalog_product_id,listing_id:row.id})))
+    const data = rows.map(({ catalog_product_id: _product, ...row }) => ({ ...row, image_url: covers.get(row.id) ?? row.image_url }))
+    return { data, total: facets[q.group], page: q.page, pageSize: q.pageSize, facets, shops, categories }
 }
 
 export async function catalogRoutes(app: FastifyInstance) {

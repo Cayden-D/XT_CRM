@@ -9,6 +9,7 @@ import { loadProductData, saveProjection } from '../integrations/product-attribu
 import { imageUrl, storeImage, toPng } from '../integrations/image-workshop.js'
 import { attributeSchema, measurementSchema, replaceAttributes, writeMeasurement } from './product-attributes.js'
 import { imageId, imageMap, displayImage } from '../integrations/product-library-images.js'
+import { catalogCoverUrls } from '../integrations/catalog-photos.js'
 import { priceSql } from './1688-catalog.js'
 import { catalogTypes, financials, financialSummary } from '../../shared/product-library.js'
 
@@ -39,8 +40,8 @@ async function detail(id:string,t:string,client:any=db){
   const prices=(await client.query('SELECT * FROM product_prices WHERE tenant_id=$1 AND product_id=$2 ORDER BY min_quantity',[t,id])).rows
   const listings=(await client.query(`SELECT l.id,l.offer_id,l.status,c.display_name AS shop FROM integration_1688_listings l JOIN integration_1688_connections c ON c.id=l.connection_id WHERE l.product_id=$1 AND l.tenant_id=$2 AND ${live} ORDER BY l.id`,[id,t])).rows
   const refs=[...(p.images??[]),...(p.detail_images??[]),...variants.map((v:Json)=>v.image_url)]
-  const map=await imageMap(refs,t)
-  return {...p,prices,image_previews:Object.fromEntries(refs.filter((r:unknown)=>typeof r==='string').map((r:string)=>[r,displayImage(r,map)])),image_refs:p.images??[],detail_image_refs:p.detail_images??[],images:(p.images??[]).map((r:string)=>displayImage(r,map)).filter(Boolean),detail_images:(p.detail_images??[]).map((r:string)=>displayImage(r,map)).filter(Boolean),variants:variants.map((v:Json)=>({...v,image_ref:v.image_url,image_url:v.image_url?displayImage(v.image_url,map):null,financials:variantFinancials(v,p)})),...attributes,listings,financials:productFinancials(p)}
+  const [map,covers]=await Promise.all([imageMap(refs,t),catalogCoverUrls(t,[{key:id,product_id:id,listing_id:null}])])
+  return {...p,prices,catalog_cover_url:covers.get(id)??null,image_previews:Object.fromEntries(refs.filter((r:unknown)=>typeof r==='string').map((r:string)=>[r,displayImage(r,map)])),image_refs:p.images??[],detail_image_refs:p.detail_images??[],images:(p.images??[]).map((r:string)=>displayImage(r,map)).filter(Boolean),detail_images:(p.detail_images??[]).map((r:string)=>displayImage(r,map)).filter(Boolean),variants:variants.map((v:Json)=>({...v,image_ref:v.image_url,image_url:v.image_url?displayImage(v.image_url,map):null,financials:variantFinancials(v,p)})),...attributes,listings,financials:productFinancials(p)}
 }
 
 async function save(r:FastifyRequest,id?:string){
@@ -127,8 +128,11 @@ export async function productLibraryRoutes(app:FastifyInstance){
     const total=(await db.query(`${base} SELECT count(*)::int AS n FROM library WHERE ${where.join(' AND ')}`,params)).rows[0].n
     const order={recent:'updated_at DESC,id',name:'name,id',price_asc:'base_price ASC NULLS LAST,id',price_desc:'base_price DESC NULLS LAST,id'}[q.sort]
     const rows=(await db.query(`${base} SELECT * FROM library WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT $${params.length+1} OFFSET $${params.length+2}`,[...params,q.pageSize,(q.page-1)*q.pageSize])).rows
-    const map=await imageMap(rows.flatMap(row=>row.images??[]),t)
-    return {data:rows.map(row=>{const {skus,images,...rest}=row;const moneyRows=skus.length?skus.map((v:Json)=>variantFinancials(v,row)):[productFinancials(row)];return {...rest,image_url:images?.[0]?displayImage(images[0],map):null,sku_count:skus.length,summary:financialSummary(moneyRows)}}),total,page:q.page,pageSize:q.pageSize,groups,categories,shops,facets:Object.fromEntries(Object.keys(catalogTypes).map(type=>[type,facets.find(row=>row.catalog_type===type)?.count??0]))}
+    const [map,covers]=await Promise.all([
+      imageMap(rows.map(row=>row.images?.[0]),t),
+      catalogCoverUrls(t,rows.map(row=>({key:`${row.kind}:${row.id}`,product_id:row.kind==='product'?row.id:null,listing_id:row.kind==='listing'?row.id:null}))),
+    ])
+    return {data:rows.map(row=>{const {skus,images,...rest}=row;const moneyRows=skus.length?skus.map((v:Json)=>variantFinancials(v,row)):[productFinancials(row)];return {...rest,image_url:covers.get(`${row.kind}:${row.id}`)??(images?.[0]?displayImage(images[0],map):null),sku_count:skus.length,summary:financialSummary(moneyRows)}}),total,page:q.page,pageSize:q.pageSize,groups,categories,shops,facets:Object.fromEntries(Object.keys(catalogTypes).map(type=>[type,facets.find(row=>row.catalog_type===type)?.count??0]))}
   })
   app.get('/library/products/:id',{preHandler:read},async r=>({data:await detail(ids.parse(r.params).id,tenant(r))}))
   app.post('/library',{preHandler:requirePermission('product:create')},async(r,reply)=>reply.code(201).send({data:await save(r)}))

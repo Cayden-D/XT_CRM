@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AlertCircle, ExternalLink, Inbox, Package, Plus, RefreshCw, Search, SearchX, Square, X } from 'lucide-react'
+import { AlertCircle, Clock3, ExternalLink, Inbox, Package, Plus, RefreshCw, Search, SearchX, X } from 'lucide-react'
 import { ApiError, type SessionUser } from './api'
-import { getShopListing, syncShop, syncNotice, type CatalogGroup, type CatalogItem, type CatalogShop, type CatalogSort, type PlatformListing } from './1688Api'
+import { getShopListing, getListingSync, startListingSync, stopListingSync, type CatalogGroup, type CatalogItem, type CatalogShop, type CatalogSort, type ListingSyncJob, type ListingSyncMode, type ListingSyncState, type PlatformListing } from './1688Api'
 import { ListingViewer } from './1688Page'
+import ListingSyncPanel, { listingSyncActive } from './ListingSyncPanel'
 import CatalogDetail from './CatalogDetail'
 import { request } from './api'
 import Pagination, { useDebounced } from './Pagination'
@@ -28,8 +29,13 @@ export default function PlatformCatalog({ user, onAdd }: { user: SessionUser; on
   const [group, setGroup] = useState<CatalogGroup>('on_sale'), [sort, setSort] = useState<CatalogSort>('recent'), [shop, setShop] = useState(''), [search, setSearch] = useState(''), [category, setCategory] = useState(''), [categories, setCategories] = useState<{ name: string; count: number }[]>([])
   const [page, setPage] = useState(1), [pageSize, setPageSize] = useState(24), [total, setTotal] = useState(0)
   const [loaded, setLoaded] = useState(false), [loading, setLoading] = useState(true), [error, setError] = useState(''), [notice, setNotice] = useState('')
-  const [syncing, setSyncing] = useState(false), [viewing, setViewing] = useState<PlatformListing | null>(null)
-  const stop = useRef(false)
+  const [viewing, setViewing] = useState<PlatformListing | null>(null)
+  const [syncState, setSyncState] = useState<ListingSyncState | null>(null)
+  const [syncPanel, setSyncPanel] = useState(false)
+  const [syncBusy, setSyncBusy] = useState(false)
+  const [syncRefresh, setSyncRefresh] = useState(0)
+  const [syncError, setSyncError] = useState('')
+  const finished = useRef<string | null>(null)
   const query = useDebounced(search.trim())
   useEffect(() => { setPage(1) }, [query, group, sort, shop, pageSize, missingPackage, category])
   const load = useCallback(async () => {
@@ -43,26 +49,59 @@ export default function PlatformCatalog({ user, onAdd }: { user: SessionUser; on
   }, [shop, group, query, sort, page, pageSize, missingPackage, category])
   useEffect(() => { void load() }, [load])
 
-  const connected = shops.filter(s => s.status === 'connected')
-  // Incremental once every shop being synced has completed a pass.
-  const incremental = connected.some(s => !shop || s.id === shop) && connected.filter(s => !shop || s.id === shop).every(s => s.listings_synced_through)
-  const lastSync = shops.filter(s => !shop || s.id === shop).map(s => s.synced_at).filter(Boolean).sort().at(-1) ?? null
-  // Reads the shop's offers through the product app (20 per call), by default only the
-  // products modified since the last completed sync; a full pass re-reads everything.
-  async function sync(requested: 'incremental' | 'full' = 'incremental') {
-    const targets = shop ? connected.filter(s => s.id === shop) : connected
-    if (!targets.length) { setError('没有已连接的店铺，请先在“设置 → 店铺授权”中授权商品应用。'); return }
-    stop.current = false; setSyncing(true); setError(''); let count = 0
-    try {
-      const notices: string[] = []
-      for (const target of targets) {
-        const before = count
-        const result = await syncShop(target.id, requested, (read, total, mode) => { count = before + read; setNotice(`${mode === 'incremental' ? '增量同步' : '全量同步'}${targets.length > 1 ? ` ${target.display_name ?? ''}` : ''}：已读取 ${read} / ${total} 件`) }, () => stop.current)
-        notices.push(`${targets.length > 1 ? `${target.display_name ?? '未命名店铺'}：` : ''}${syncNotice(result)}`)
-        if (result.stopped) break
+  useEffect(() => {
+    if (!canManage) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    async function poll() {
+      let delay = 15_000
+      try {
+        const state = await getListingSync(controller.signal)
+        if (controller.signal.aborted) return
+        setSyncState(state)
+        setSyncError('')
+        if (state.jobs.some(listingSyncActive)) delay = 3_000
+      } catch (error) {
+        if (!controller.signal.aborted) setSyncError(message(error))
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(() => void poll(), delay)
       }
-      setNotice(notices.join('；'))
-    } catch (cause) { setError(`${message(cause)}（本轮已读取 ${count} 件，已保存的数据可继续查看）`) } finally { setSyncing(false); await load() }
+    }
+    void poll()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [canManage, syncRefresh])
+  useEffect(() => {
+    if (!syncState) return
+    const key = syncState.jobs.filter(j => j.finished_at).map(j => `${j.run_id}:${j.finished_at}`).join(',')
+    if (finished.current !== null && key && key !== finished.current) void load()
+    finished.current = key
+  }, [syncState, load])
+
+  const connected = shops.filter(s => s.status === 'connected' && (!shop || s.id === shop))
+  const jobs = syncState?.jobs ?? []
+  const activeJobs = jobs.filter(listingSyncActive)
+  const active = activeJobs.length === 1 ? activeJobs[0] : null
+  const syncSummary = active
+    ? `${active.display_name} · ${active.status === 'queued' ? '排队中' : '同步中'} · 已读取 ${active.read_count}${active.total === null ? '' : ` / ${active.total}`} 件`
+    : activeJobs.length ? `${activeJobs.length} 家店铺正在后台同步或排队` : ''
+  const syncing = connected.length > 0 && connected.every(s => activeJobs.some(j => j.connection_id === s.id))
+  const incremental = connected.length > 0 && connected.every(s => s.listings_synced_through)
+  const lastSync = shops.filter(s => !shop || s.id === shop).map(s => s.listings_synced_through).filter(Boolean).sort().at(-1) ?? null
+  const refreshSync = () => setSyncRefresh(value => value + 1)
+  async function sync(mode: ListingSyncMode = 'incremental') {
+    setSyncBusy(true)
+    try {
+      const { data } = await startListingSync(shop || null, mode)
+      setNotice(data.queued ? '已加入后台同步，离开页面后仍会继续。' : '所选店铺已在后台同步。')
+      refreshSync()
+    } catch (cause) { setNotice(message(cause)) } finally { setSyncBusy(false) }
+  }
+  async function stop(job: ListingSyncJob) {
+    setSyncBusy(true)
+    try {
+      await stopListingSync(job.run_id)
+      setNotice('已停止同步，已保存的商品可以继续查看。')
+    } catch (cause) { setNotice(message(cause)) } finally { setSyncBusy(false); refreshSync() }
   }
   const open = (item: CatalogItem) => setDetailId(item.id)
   async function openPlatform() { try { setViewing((await getShopListing(detailId)).data) } catch (cause) { setError(message(cause)) } }
@@ -79,22 +118,27 @@ export default function PlatformCatalog({ user, onAdd }: { user: SessionUser; on
       <select className="catalog-select" value={sort} onChange={e => setSort(e.target.value as CatalogSort)} aria-label="排序">{(Object.keys(sortNames) as CatalogSort[]).map(k => <option key={k} value={k}>{sortNames[k]}</option>)}</select>
       <label className="catalog-check"><input type="checkbox" checked={missingPackage} onChange={e => setMissingPackage(e.target.checked)} />只看缺件重尺</label>
       {onAdd && <button className="catalog-secondary" onClick={onAdd}><Plus size={15} />手动添加</button>}
-      {canManage && (syncing
-        ? <button className="catalog-primary" onClick={() => { stop.current = true }}><Square size={14} />停止同步</button>
-        : <><button className="catalog-primary" disabled={!connected.length} title={incremental ? '只读取上次同步后修改过的商品' : '首次同步会读取全部商品'} onClick={() => void sync()}><RefreshCw size={16} />{incremental ? '同步变动' : '同步平台商品'}</button>
-          {incremental && <button className="catalog-secondary" onClick={() => void sync('full')} title="重新读取店铺全部商品，用于核对或同步曾中断时">全量同步</button>}</>)}
+      {canManage && <>
+        <button className="catalog-secondary" aria-expanded={syncPanel} aria-controls={syncPanel ? 'listing-sync-panel' : undefined} onClick={() => setSyncPanel(value => !value)}><Clock3 size={16} />同步设置{activeJobs.length > 0 && `（${activeJobs.length}）`}</button>
+        <button className="catalog-primary" disabled={!connected.length || syncBusy || syncing} onClick={() => void sync()}><RefreshCw size={16} />{incremental ? '同步变动' : '同步平台商品'}</button>
+        {incremental && <button className="catalog-secondary" disabled={syncBusy || syncing} onClick={() => void sync('full')}>全量同步</button>}
+      </>}
     </section>
+    {canManage && syncError && <p className="catalog-sync-note" role="status">无法读取同步状态：{syncError}</p>}
+    {canManage && syncPanel && (syncState
+      ? <ListingSyncPanel settings={syncState.settings} jobs={jobs} stop={job => void stop(job)} busy={syncBusy} changed={refreshSync} />
+      : <p className="catalog-sync-note" role="status">{syncError ? '同步状态读取失败，系统会自动重试。' : '正在读取同步设置…'}</p>)}
     <div className="catalog-subhead">
       <div className="catalog-tabs" role="tablist" aria-label="平台状态">{(Object.keys(groupNames) as CatalogGroup[]).filter(k => k !== 'other' || facets.other > 0).map(k =>
         <button key={k} role="tab" aria-selected={group === k} className={group === k ? 'active' : ''} onClick={() => setGroup(k)}>{groupNames[k]}<span>{facets[k]}</span></button>)}</div>
-      <span className="catalog-sync-note">{lastSync ? `同步于 ${ago(lastSync)}` : '尚未同步'}</span>
+      <span className="catalog-sync-note" role="status">{syncSummary || (lastSync ? `同步于 ${ago(lastSync)}` : '尚未同步')}</span>
     </div>
     {error && <section className="state-card error-state compact"><AlertCircle size={25} /><h2>出了点问题</h2><p>{error}</p><button onClick={() => void load()}><RefreshCw size={15} />重新加载</button></section>}
     {!error && !loaded && <section className="card-grid" aria-busy="true">{Array.from({ length: 8 }, (_, i) => <div key={i} className="card-skeleton"><div /><span /><span /><span /></div>)}</section>}
     {!error && noShops && <NeedShop text="还没有连接 1688 店铺" />}
     {!error && loaded && !noShops && !items.length && (filtered
       ? <section className="state-card compact"><SearchX size={26} /><h2>没有符合条件的商品</h2><p>换个关键词，或切换店铺。</p><button onClick={() => { setSearch(''); setShop(''); setMissingPackage(false) }}>清除筛选</button></section>
-      : <section className="state-card compact"><Inbox size={28} /><h2>{group === 'on_sale' ? '还没有在售商品' : `没有${groupNames[group]}的商品`}</h2>{canManage && connected.length > 0 && <button onClick={() => void sync()} disabled={syncing}><RefreshCw size={15} />同步平台商品</button>}</section>)}
+      : <section className="state-card compact"><Inbox size={28} /><h2>{group === 'on_sale' ? '还没有在售商品' : `没有${groupNames[group]}的商品`}</h2>{canManage && connected.length > 0 && <button onClick={() => void sync()} disabled={syncing || syncBusy}><RefreshCw size={15} />同步平台商品</button>}</section>)}
     {!error && loaded && items.length > 0 && <section className={`card-grid ${loading ? 'is-loading' : ''}`}>{items.map(item => <article key={item.id} className="goods-card">
       <button className="goods-media" onClick={() => void open(item)} aria-label={`查看 ${item.title}`}><Package size={28} />{item.image_url && <img src={imageUrl(item.image_url)} alt="" loading="lazy" referrerPolicy="no-referrer" onError={e => { e.currentTarget.style.display = 'none' }} />}
         {item.category && <span className="goods-source">{item.category}</span>}<span className={`goods-stage ${item.status === 'published' ? 'product-active' : item.status.includes('expired') ? 'product-inactive' : 'product-draft'}`}>{statusNames[item.status] ?? item.status}</span></button>

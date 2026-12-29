@@ -1,3 +1,6 @@
+import { fetchListingSyncPage, LISTING_PAGE_SIZE, listingSyncWindow, recordListingSyncComplete, saveListing } from '../integrations/1688-listing-sync-page.js'
+import { listingSyncRoutes } from './1688-listing-sync.js'
+import { tryListingSyncLock } from '../integrations/1688-listing-sync.js'
 import { appendDetailBody, originalDetailBody, detailAppendShop } from '../integrations/shop-detail-append.js'
 import {categoryValue,categoryEmpty} from '../../shared/1688-category-values.js'
 import { tokenAuthorizationRoutes } from './1688-token-authorization.js'
@@ -29,6 +32,7 @@ const digitId = z.string().regex(/^\d{1,20}$/)
 const scene = z.enum(['cbu','popular','industry','processing'])
 const listInput = z.object({ connectionId: z.string().uuid().optional(), search: z.string().trim().max(100).optional(), page: z.coerce.number().int().min(1).default(1) })
 const draftInput = z.object({ connectionId: z.string().uuid(), productId: z.string().uuid(), catId: digitId, scene })
+export { platformTime } from '../integrations/1688-listing-sync-page.js'
 type Json = Record<string, any>
 
 async function connectionExists(id: string, tenantId: string) {
@@ -95,21 +99,6 @@ export function validatePublishBody(schema: Json, body: Json): string[] {
   if (String(values.quotationType?.value) === '1' && (!Array.isArray(values.skuTable) || !values.skuTable.length || values.skuTable.some((row:Json) => typeof row.sku_price !== 'number' || row.sku_price <= 0))) missing.push('按规格报价的 SKU 单价')
   if (Array.isArray(values.priceRange)) for (const row of values.priceRange) if (!row || !Number.isInteger(row.pricerange_beginAmount) || row.pricerange_beginAmount < 1 || typeof row.pricerange_price !== 'number' || row.pricerange_price <= 0) { missing.push('阶梯报价与起批量'); break }
   return [...new Set(missing)]
-}
-
-const SYNC_OVERLAP_MS = 10 * 60_000
-/** 1688 date parameter format, Beijing time: 20180717174002000+0800. */
-export const platformTime = (iso: string) => new Date(new Date(iso).getTime() + 8 * 3_600_000).toISOString().replace(/[-:T.Z]/g, '').slice(0, 17) + '+0800'
-
-async function saveListing(tenantId: string, connectionId: string, info: Json, productId?: string) {
-  const offerId = String(info.productID || info.itemId || '')
-  if (!/^\d+$/.test(offerId)) throw new IntegrationError('INVALID_PRODUCT', '平台商品缺少有效 ID。')
-  const image = info.image?.images?.[0] || null
-  const saved = await db.query(`INSERT INTO integration_1688_listings(tenant_id,connection_id,offer_id,product_id,title,status,image_url,snapshot) VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-    ON CONFLICT(connection_id,offer_id) DO UPDATE SET product_id=coalesce(excluded.product_id,integration_1688_listings.product_id),title=excluded.title,status=excluded.status,image_url=excluded.image_url,snapshot=excluded.snapshot,synced_at=now(),binding_revision=integration_1688_listings.binding_revision+CASE WHEN excluded.product_id IS NOT NULL AND integration_1688_listings.product_id IS DISTINCT FROM excluded.product_id THEN 1 ELSE 0 END,sku_bindings=CASE WHEN excluded.product_id IS NOT NULL AND integration_1688_listings.product_id IS DISTINCT FROM excluded.product_id THEN '[]'::jsonb ELSE integration_1688_listings.sku_bindings END
-    WHERE excluded.product_id IS NULL OR integration_1688_listings.product_id IS NULL OR integration_1688_listings.product_id=excluded.product_id RETURNING id`,
-    [tenantId, connectionId, offerId, productId || null, String(info.subject || ''), String(info.status || 'unknown'), typeof image === 'string' ? image : null, JSON.stringify(info)])
-  if (!saved.rows.length) throw new IntegrationError('BINDING_CONFLICT', '平台商品已关联其他正式产品，不能覆盖。', 409)
 }
 
 /**
@@ -235,6 +224,7 @@ export async function integration1688Routes(app: FastifyInstance) {
   await listingBindingRoutes(app)
   await deleteListingRoutes(app)
   await catalogRoutes(app)
+  await listingSyncRoutes(app)
   await publishTemplateRoutes(app)
   await agent1688Routes(app, publishDraft)
   await collectionQueueRoutes(app)
@@ -327,27 +317,22 @@ export async function integration1688Routes(app: FastifyInstance) {
       total: z.number().int().min(0).optional(),
     }).parse(request.body || {})
     const tenantId = request.authUser.tenantId
-    const connection = (await db.query('SELECT listings_synced_through FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2', [id, tenantId])).rows[0]
-    if (!connection) throw new IntegrationError('NOT_FOUND', '店铺连接不存在。', 404)
-    let window = input.window
-    if (!window || input.pageNo === 1) {
-      const since = input.mode === 'incremental' && connection.listings_synced_through ? new Date(new Date(connection.listings_synced_through).getTime() - SYNC_OVERLAP_MS) : null
-      window = { from: since?.toISOString() ?? null, to: new Date().toISOString() }
-    }
-    if (new Date(window.to).getTime() > Date.now() + 60_000 || (window.from && window.from >= window.to)) throw new IntegrationError('INVALID_WINDOW', '同步时间窗口不正确，请重新开始同步。', 400)
-    const response = await callProductApi(id, tenantId, request.authUser.sub, 'alibaba.product.list.get', {
-      pageNo: input.pageNo, pageSize: 20, orderByCondition: 'ID', orderByType: 'ASC', needDetail: true,
-      ...(window.from ? { startModifyTime: platformTime(window.from), endModifyTime: platformTime(window.to) } : {}),
-    }, request.id)
-    const page = (response.result as Json)?.pageResult as Json
-    if (!page || !Array.isArray(page.resultList)) throw new IntegrationError('INVALID_LIST', '平台商品列表格式不正确。')
-    for (const info of page.resultList) await saveListing(tenantId, id, info)
-    const total = Number(page.totalRecords || 0)
-    const hasMore = page.resultList.length === 20 && (!total || input.pageNo * 20 < total)
-    const stable = input.pageNo === 1 || input.total === undefined || input.total === total
-    if (!hasMore && stable) await db.query(`UPDATE integration_1688_connections SET listings_synced_through=GREATEST(listings_synced_through,$3::timestamptz),
-      listings_full_synced_at=CASE WHEN $4 THEN now() ELSE listings_full_synced_at END,updated_at=now() WHERE id=$1 AND tenant_id=$2`, [id, tenantId, window.to, !window.from])
-    return { data: { count: page.resultList.length, total: input.pageNo === 1 ? total : input.total ?? total, pageNo: input.pageNo, hasMore, mode: window.from ? 'incremental' : 'full', window, completed: !hasMore && stable } }
+    const result = await tryListingSyncLock(async client => {
+      const connection = (await client.query('SELECT listings_synced_through FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2', [id, tenantId])).rows[0]
+      if (!connection) throw new IntegrationError('NOT_FOUND', '店铺连接不存在。', 404)
+      const active = await client.query("SELECT 1 FROM integration_1688_listing_sync_jobs WHERE connection_id=$1 AND status IN ('queued','running')", [id])
+      if (active.rowCount) throw new IntegrationError('SYNC_BUSY', '店铺已有后台同步任务，请查看同步进度。', 409)
+      const window = input.window && input.pageNo > 1 ? input.window : listingSyncWindow(input.mode, connection.listings_synced_through)
+      if (new Date(window.to).getTime() > Date.now() + 60_000 || (window.from && window.from >= window.to)) throw new IntegrationError('INVALID_WINDOW', '同步时间窗口不正确，请重新开始同步。', 400)
+      const { items, total } = await fetchListingSyncPage({ connectionId: id, tenantId, actorId: request.authUser.sub, requestId: request.id }, input.pageNo, window)
+      for (const info of items) await saveListing(tenantId, id, info, undefined, client)
+      const hasMore = items.length === LISTING_PAGE_SIZE && input.pageNo * LISTING_PAGE_SIZE < total
+      const stable = input.pageNo === 1 || input.total === undefined || input.total === total
+      if (!hasMore && stable) await recordListingSyncComplete(client, tenantId, id, window)
+      return { data: { count: items.length, total: input.pageNo === 1 ? total : input.total ?? total, pageNo: input.pageNo, hasMore, mode: window.from ? 'incremental' : 'full', window, completed: !hasMore && stable } }
+    })
+    if (!result) throw new IntegrationError('SYNC_BUSY', '后台正在同步平台商品，请稍后重试。', 409)
+    return result
   })
   app.get('/listings', { preHandler: requirePermission('integration:read') }, async request => {
     const input = listInput.parse(request.query)

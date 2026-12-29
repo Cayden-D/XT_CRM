@@ -24,10 +24,11 @@ try{
   records[1].listings=[{id:randomUUID(),connection_id:shops[1].id,offer_id:'710002',shop:shops[1].display_name,status:'published'}]
   records[2].listings=shops.slice(0,2).map((s,i)=>({id:randomUUID(),connection_id:s.id,offer_id:`71000${i+3}`,shop:s.display_name,status:'published'}))
   records.push({...records[0],id:randomUUID(),name:'已下架产品应当过滤',listings:[{...records[0].listings[0],status:'expired'}]},{...records[3],id:randomUUID(),name:'本地停用产品应当过滤',status:'inactive'})
-  const item=p=>({id:p.id,kind:'product',name:p.name,sku:p.sku,catalog_type:p.catalog_type,catalog_group:p.catalog_group,category:p.category,supplier_name:p.supplier_name,currency:p.base_currency,status:p.status,image_url:p.images[0]??null,listings:p.listings,sku_count:p.variants.length,updated_at:new Date().toISOString(),summary:{sale:range(p.financials.sale),cost:range(p.financials.cost),tax:range(p.financials.tax),profit:range(p.financials.profit),margin:range(p.financials.margin),incomplete:p.financials.profit==null?1:0,total:1}})
+  const item=p=>({id:p.id,kind:'product',name:p.name,sku:p.sku,catalog_type:p.catalog_type,catalog_group:p.catalog_group,category:p.category,supplier_name:p.supplier_name,currency:p.base_currency,status:p.status,image_url:p.catalog_cover_url??p.images[0]??null,listings:p.listings,sku_count:p.variants.length,updated_at:new Date().toISOString(),summary:{sale:range(p.financials.sale),cost:range(p.financials.cost),tax:range(p.financials.tax),profit:range(p.financials.profit),margin:range(p.financials.margin),incomplete:p.financials.profit==null?1:0,total:1}})
   browser=await chromium.launch({headless:true,channel:'chrome'})
   const page=await browser.newPage({viewport:{width:1440,height:1100}}),errors=[],saves=[],uploads=[]
   let failRead=false,failSave=false,platformCalls=0,hideGroups=false
+  const photoAlbums=new Map()
   page.on('pageerror',e=>errors.push(e.message))
   await page.route('https://fixture.invalid/**',route=>{
     const n=Number(/product-(\d)/.exec(route.request().url())?.[1]??0),colors=['#27465f','#557373','#575d73','#78716a']
@@ -55,6 +56,23 @@ try{
       assert.equal(req.method(),'POST');assert.ok(req.postDataJSON().content)
       const ref=`library-image:${randomUUID()}`;uploads.push(ref)
       return reply({data:{ref,url:'https://fixture.invalid/uploaded.png',width:600,height:400}},201)
+    }
+    if(path.startsWith('/api/products/catalog/photos/product/')){
+      const id=path.split('/').pop()
+      const album=photoAlbums.get(id)??{photos:[],coverId:null,coverUrl:null,limit:20}
+      if(req.method()==='PATCH'){
+        const {action,imageId,photoId}=req.postDataJSON()
+        if(action==='add'){
+          assert.equal(`library-image:${imageId}`,uploads.at(-1))
+          album.photos.push({id:randomUUID(),url:'https://fixture.invalid/actual.png'})
+        }
+        if(action==='remove')album.photos=album.photos.filter(photo=>photo.id!==photoId)
+        if(action==='cover')album.coverId=photoId
+        album.coverUrl=album.photos.find(photo=>photo.id===album.coverId)?.url??null
+        docs.get(id).catalog_cover_url=album.coverUrl
+        photoAlbums.set(id,album)
+      }else assert.equal(req.method(),'GET')
+      return reply({data:album})
     }
     if(path==='/api/products/library'&&req.method()==='POST'||path.startsWith('/api/products/library/products/')&&req.method()==='PUT'){
       const input=req.postDataJSON();saves.push(input)
@@ -150,11 +168,32 @@ try{
   assert.deepEqual(saved.variants[0].attributes,{颜色:'白色'})
   assert.equal(saved.images[0],uploads[0]);assert.equal(saved.variants[0].image,uploads[1])
   await page.getByRole('button',{name:'查看产品 ODM 多功能料理机',exact:true}).click();viewer=page.getByRole('dialog',{name:'产品资料',exact:true});await viewer.waitFor()
+  let realPhotos=viewer.getByRole('region',{name:'实拍图',exact:true})
+  await realPhotos.getByText('暂无实拍图。').waitFor()
+  await realPhotos.getByLabel('选择实拍图文件').setInputFiles({name:'actual.png',mimeType:'image/png',buffer:png})
+  await realPhotos.getByRole('button',{name:'将实拍图 1 设为目录主图',exact:true}).click()
+  await realPhotos.getByText('目录主图',{exact:true}).waitFor()
+  assert.equal(await viewer.locator('.pl-gallery-main img').getAttribute('src'),'https://fixture.invalid/actual.png')
+  const newItem=page.getByRole('button',{name:'查看产品 ODM 多功能料理机',exact:true})
+  await page.waitForFunction(()=>document.querySelector('.pl-card-image[aria-label="查看产品 ODM 多功能料理机"] img')?.getAttribute('src')==='https://fixture.invalid/actual.png')
+  assert.equal(await newItem.locator('img').getAttribute('src'),'https://fixture.invalid/actual.png')
+  await realPhotos.scrollIntoViewIfNeeded()
   await page.screenshot({path:`${output}/detail-mobile.png`});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false)
+  await page.keyboard.press('Escape');await viewer.waitFor({state:'hidden'})
+  await newItem.click();viewer=page.getByRole('dialog',{name:'产品资料',exact:true})
+  realPhotos=viewer.getByRole('region',{name:'实拍图',exact:true})
+  await realPhotos.getByRole('button',{name:'恢复默认主图',exact:true}).click()
+  await realPhotos.getByText('已恢复默认主图。',{exact:true}).waitFor()
+  assert.equal(await viewer.locator('.pl-gallery-main img').getAttribute('src'),'https://fixture.invalid/uploaded.png')
   await page.keyboard.press('Escape')
   await page.goto(`${base}?readonly=1`);await page.locator('.pl-card').first().waitFor()
   assert.equal(await page.getByRole('button',{name:'添加产品',exact:true}).count(),0)
   assert.equal(await page.getByRole('button',{name:/^编辑产品 /}).count(),0)
+  await page.getByRole('button',{name:'查看产品 ODM 多功能料理机',exact:true}).click()
+  viewer=page.getByRole('dialog',{name:'产品资料',exact:true})
+  await viewer.getByRole('link',{name:'查看实拍图 1',exact:true}).waitFor()
+  assert.equal(await viewer.getByRole('button',{name:'上传实拍图',exact:true}).count(),0)
+  await page.keyboard.press('Escape')
   failRead=true;await page.getByRole('button',{name:'刷新产品目录',exact:true}).click();await page.getByRole('heading',{name:'产品目录加载失败'}).waitFor()
   await page.getByRole('button',{name:'重试',exact:true}).click();await page.locator('.pl-card').first().waitFor()
   hideGroups=true;await page.goto(base);await page.locator('.pl-card').first().waitFor()
@@ -162,5 +201,5 @@ try{
   await classification.selectOption('category:车载电器');await page.waitForFunction(()=>document.querySelectorAll('.pl-card').length===2)
   for(const width of [320,768,1024,1440]){await page.setViewportSize({width,height:1100});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);await page.screenshot({path:`${output}/category-filter-${width}.png`})}
   assert.deepEqual(errors,[]);assert.equal(platformCalls,0)
-  console.log(JSON.stringify({catalogLayout:'ok',detail:'ok',typeFilter:'ok',categoryFilter:'ok',shopFilter:'ok',shopEmptyAndReset:'ok',publishedOnly:'ok',emptyCustomGroups:'ok',compactView:'ok',localCreate:'ok',skuIdentity:'ok',imageUpload:'ok',profitPreview:'ok',measurement:'ok',saveError:'ok',readError:'ok',readOnly:'ok',responsive:'320/768/1024/1440',livePlatformCalls:0,screenshots:output}))
+  console.log(JSON.stringify({catalogLayout:'ok',detail:'ok',typeFilter:'ok',categoryFilter:'ok',shopFilter:'ok',shopEmptyAndReset:'ok',publishedOnly:'ok',emptyCustomGroups:'ok',compactView:'ok',localCreate:'ok',skuIdentity:'ok',imageUpload:'ok',catalogCoverUploadSelectionAndReset:'ok',profitPreview:'ok',measurement:'ok',saveError:'ok',readError:'ok',readOnly:'ok',responsive:'320/768/1024/1440',livePlatformCalls:0,screenshots:output}))
 }finally{await browser?.close();await Promise.all(paths.map(path=>rm(path,{force:true})))}

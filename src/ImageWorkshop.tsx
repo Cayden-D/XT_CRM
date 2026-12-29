@@ -332,7 +332,7 @@ export function ImageAutomationSettings({editable}:{editable:boolean}) {
   }
   return <section className="iw-settings">
     <h3><Wand2 size={18}/>AI 图片自动处理</h3>
-    <Note>开启后，进入<b>采集自动上架</b>的商品<b>不再检查原图</b>：直接以原图为参考，生成 5 张主图（依次为 1688 首图、卖点、场景、规格尺寸、白底）和 3 张详情图（主海报、产品优势、产品特点），<b>生成图也不做水印/Logo 复检</b>，自动上传店铺相册后用于上架；可另行开启下方的 SKU 图微调。生图失败会自动重试，仍失败时任务停下并写明原因。未进入自动上架队列的商品仍按原方式检查主图，并为带他人标识的位置生成替代图。</Note>
+    <Note>开启后，<b>采集自动上架</b>会以原图为参考，生成 5 张主图（1688 首图、卖点、场景、规格尺寸、白底）和 3 张详情图（主海报、产品优势、产品特点），并上传到店铺相册。可另行开启下方的 SKU 图微调。生图失败会自动重试，持续失败时队列会显示原因。</Note>
     {settings && <div className="iw-settings-grid">
       <label className="agent-switch"><input type="checkbox" role="switch" aria-label="AI 图片自动处理" checked={settings.auto_replace} disabled={!editable || busy || (!settings.auto_replace && services?.apimart === false)} onChange={e => { if (e.target.checked) { setAgreed(false); setConfirming('images') } else void save({ autoReplace:false }) }}/><span>{settings.auto_replace ? '已开启' : '已关闭'}</span></label>
       <label>默认质量<select value={settings.suite_quality} disabled={!editable || busy} onChange={e => void save({ suiteQuality:e.target.value })}><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
@@ -340,7 +340,7 @@ export function ImageAutomationSettings({editable}:{editable:boolean}) {
     </div>}
     {settings && <div className="iw-hero-badges">
       <b id="sku-restyle-title">SKU 图微调</b>
-      <small id="sku-restyle-help">仅对新创建的采集自动上架图片批次生效。微调文字排版、背景与光影，保持商品款式、颜色、材质、结构和规格文字一致；每张生成图会与对应原图核对，未通过会自动重试。多个 SKU 共用原图时只生成一次，每件商品最多处理 30 张不同原图。</small>
+      <small id="sku-restyle-help">新建批次优先为商品换一个合适的拍摄视角。原图不适合换角度时，调整背景或文字排版。生成后核对款式、颜色、材质、结构和规格文字，未通过会自动重试。共用原图的 SKU 只生成一次，每件商品最多处理 30 张不同原图。</small>
       <label className="agent-switch"><input type="checkbox" role="switch" aria-labelledby="sku-restyle-title" aria-describedby="sku-restyle-help" checked={settings.auto_restyle_sku ?? false} disabled={!editable || busy || (!settings.auto_restyle_sku && (!settings.auto_replace || services?.apimart === false))} onChange={e => { if (e.target.checked) { setAgreed(false); setConfirming('sku') } else void save({ autoRestyleSku:false }) }}/><span>{settings.auto_restyle_sku ? '已开启' : '已关闭'}</span></label>
       {!settings.auto_replace && <small>请先开启 AI 图片自动处理；总开关关闭时不创建新的 SKU 微调任务。</small>}
     </div>}
@@ -350,7 +350,7 @@ export function ImageAutomationSettings({editable}:{editable:boolean}) {
     {error && <p className="iw-error"><AlertCircle size={14}/>{error}</p>}
     {confirming && <div className="dialog-layer shop-dialog"><button className="drawer-scrim" aria-label="取消" onClick={() => setConfirming(null)}/><section ref={confirmation} className="shop-modal" role="dialog" aria-modal="true" aria-label={confirming === 'sku' ? '开启 SKU 图微调' : '开启 AI 图片自动处理'}>
       <header><h2>{confirming === 'sku' ? '开启 SKU 图微调' : '开启 AI 图片自动处理'}</h2><button title="关闭" onClick={() => setConfirming(null)}><X size={18}/></button></header>
-      <div className="shop-modal-body">{confirming === 'sku' ? <p>开启后，新图片批次会为每张不同的 SKU 原图额外生成一张微调图，并进行商品与规格文字一致性校验，增加生图、校验费用和处理时间。已在处理的批次沿用原设置。</p> : <p>采集自动上架的每件商品会生成 8 张新图，并上传 8 张到店铺相册，耗时约几分钟。</p>}<p>原图和生成图都不再检查水印或品牌 Logo：参考图里的他人标识可能被模型照搬到新图并直接发布，请自行确认商品和图片的使用权。</p>
+      <div className="shop-modal-body">{confirming === 'sku' ? <p>开启后，新图片批次会为每张不同的 SKU 原图额外生成一张微调图，并进行商品与规格文字一致性校验，增加生图、校验费用和处理时间。已在处理的批次沿用原设置。</p> : <p>采集自动上架的每件商品会生成 8 张新图，并上传到店铺相册，耗时约几分钟。</p>}<p>采集自动上架跳过图片水印和品牌 Logo 检查，请确认商品和图片的使用权。</p>
         <label className="shop-review-check"><input type="checkbox" checked={agreed} onChange={e => setAgreed(e.target.checked)}/>确认图片资料发送至模型服务并产生费用</label></div>
       <footer><button className="shop-button" onClick={() => setConfirming(null)}>取消</button><button className="shop-button primary" disabled={!agreed || busy} onClick={() => void save(confirming === 'sku' ? { autoRestyleSku:true } : { autoReplace:true }, true)}><Bot size={16}/>开启</button></footer></section></div>}
   </section>

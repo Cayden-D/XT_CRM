@@ -37,23 +37,18 @@ export const getShopConnectionUsage = (id:string) => request<{data:ShopConnectio
 export const deleteShopConnection = (id:string) => request<{data:{deleted:boolean}}>(`${base}/connections/${id}`,{method:'DELETE',body:JSON.stringify({deletePublishedRecords:true})})
 export const disableShopConnection = (id:string) => post(`/connections/${id}/disable`)
 export const renameShopConnection=(id:string,name:string,expectedName:string)=>request<{data:{id:string;display_name:string}}>(`${base}/connections/${id}`,{method:'PATCH',body:JSON.stringify({name,expectedName})})
-export type SyncWindow = { from:string|null; to:string }
-/** One page of 平台商品 sync; page 1 picks the window (incremental needs an earlier completed sync, else it reads everything). */
-export const syncShopPage = (id:string,body:{pageNo:number;mode:'full'|'incremental';window?:SyncWindow;total?:number}) => post<{data:{count:number;total:number;pageNo:number;hasMore:boolean;mode:'full'|'incremental';window:SyncWindow;completed:boolean}}>(`/connections/${id}/sync`,body)
-const syncTime=(value:string)=>new Date(value).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})
-export const syncNotice=(r:{count:number;mode:'full'|'incremental';completed:boolean;since:string|null;stopped:boolean})=>r.stopped?`同步已停止，本轮已读取 ${r.count} 件`
-  :`${r.mode==='incremental'?`增量同步完成：${r.since?`${syncTime(r.since)} 之后`:''}有变动的商品 ${r.count} 件`:`全量同步完成，共读取 ${r.count} 件`}${r.completed?'':'；同步期间店铺商品数有变化，下次同步会重新检查这段时间'}`
-/** Runs a whole sync pass page by page; `incremental` reads only products modified since the last completed pass. */
-export async function syncShop(id:string,requested:'full'|'incremental',progress:(read:number,total:number,mode:'full'|'incremental')=>void,stopped:()=>boolean){
-  let hasMore=true,window:SyncWindow|undefined,total:number|undefined,completed=false,mode=requested,count=0
-  for(let pageNo=1;hasMore&&!stopped();pageNo++){
-    if(pageNo>1000)throw new Error('本轮同步达到分页上限，请联系管理员继续。')
-    const result=(await syncShopPage(id,{pageNo,mode:requested,window,total})).data
-    window=result.window;total=result.total;mode=result.mode;completed=result.completed;count+=result.count;hasMore=result.hasMore
-    progress(count,result.total,mode)
-  }
-  return {count,mode,completed,since:window?.from??null,stopped:hasMore}
+export type ListingSyncMode = 'full' | 'incremental'
+export type ListingSyncSettings = { enabled: boolean; time: string }
+export type ListingSyncJob = {
+  connection_id: string; run_id: string; display_name: string; mode: ListingSyncMode; trigger: 'manual' | 'scheduled'
+  status: 'queued' | 'running' | 'completed' | 'incomplete' | 'failed' | 'cancelled'
+  read_count: number; total: number | null; queued_at: string; finished_at: string | null; message: string | null
 }
+export type ListingSyncState = { settings: ListingSyncSettings; jobs: ListingSyncJob[] }
+export const getListingSync = (signal?: AbortSignal) => request<ListingSyncState>(`${base}/listing-sync`, { signal })
+export const saveListingSyncSettings = (settings: ListingSyncSettings) => request<{data: ListingSyncSettings}>(`${base}/listing-sync/settings`, { method: 'PUT', body: JSON.stringify(settings) })
+export const startListingSync = (connectionId: string | null, mode: ListingSyncMode) => post<{ data: { queued: number } }>('/listing-sync/jobs', { connectionId, mode })
+export const stopListingSync = (id: string) => post<{ data: { cancelled: boolean } }>(`/listing-sync/jobs/${id}/cancel`, {})
 export const getShopListings = (connectionId:string,page:number,search:string) => request<{data:PlatformListing[]}>(`${base}/listings?${new URLSearchParams({connectionId,page:String(page),search})}`)
 export const getShopListing = (id:string) => request<{data:PlatformListing}>(`${base}/listings/${id}`)
 export type CatalogGroup='on_sale'|'expired'|'other'
