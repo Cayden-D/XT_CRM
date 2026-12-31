@@ -6,6 +6,7 @@ import { forgetAccount, hasPermission, requireAuth } from '../auth.js'
 import { IntegrationError } from '../integrations/1688.js'
 import { CREDITS_PER_IMAGE, IMAGE_MODEL_CHOICES, listTeams, teamCreditActivity, teamOf, TEXT_MODEL_CHOICES, updateTeam } from '../integrations/teams.js'
 import { IMAGE_MODEL_NAMES } from '../llm/apimart-image.js'
+import { buyCreditPackage, creditTopUp, redeemCreditBalance } from '../integrations/opcpay-credits.js'
 
 /**
  * 账户管理 (super administrator only, permission user:manage): open accounts, change roles, disable/enable and reset
@@ -96,17 +97,44 @@ export async function userRoutes(app: FastifyInstance) {
     const team = await teamOf(tenant(request), request.authUser.sub)
     return { data: { name: team.ownerName, unlimited: team.unlimited, credits: team.credits, perImage: CREDITS_PER_IMAGE } }
   })
-  app.get('/team/credits', { preHandler: requireAuth }, async (request, reply) => {
-    const { sub, permissions } = request.authUser
-    if (!['user:manage', 'user:manage_team', 'integration:manage'].some(permission => hasPermission(permissions, permission))) {
+  const viewCredits = async (request: FastifyRequest, reply: import('fastify').FastifyReply) => {
+    await requireAuth(request, reply)
+    if (reply.sent) return
+    if (!['user:manage', 'user:manage_team', 'integration:manage'].some(permission => hasPermission(request.authUser.permissions, permission))) {
       throw new AccountError(403, 'FORBIDDEN', '当前账号没有查看团队积分明细的权限。')
     }
+    reply.header('Cache-Control', 'no-store')
+  }
+  app.get('/team/credits', { preHandler: viewCredits }, async request => {
     const { page, pageSize } = z.object({
       page: z.coerce.number().int().positive().default(1),
       pageSize: z.coerce.number().int().min(1).max(50).default(20),
     }).strict().parse(request.query)
-    reply.header('Cache-Control', 'no-store')
-    return { data: await teamCreditActivity(tenant(request), sub, page, pageSize) }
+    return { data: await teamCreditActivity(tenant(request), request.authUser.sub, page, pageSize) }
+  })
+  const rechargeScope = async (request: FastifyRequest) => {
+    const { tenantId, sub: actorId } = request.authUser
+    const team = await teamOf(tenantId, actorId)
+    return { tenantId, actorId, ownerId: team.ownerId, unlimited: team.unlimited }
+  }
+  const payableScope = async (request: FastifyRequest) => {
+    const scope = await rechargeScope(request)
+    if (scope.unlimited) throw new AccountError(409, 'OPCPAY_NOT_NEEDED', '当前账号不限积分额度。')
+    return scope
+  }
+  app.get('/team/credits/top-up', { preHandler: viewCredits }, async request => {
+    const scope = await rechargeScope(request)
+    return { data: scope.unlimited ? { enabled: false } : await creditTopUp(scope) }
+  })
+  app.post('/team/credits/top-up/purchase', { preHandler: viewCredits }, async request => {
+    const { actionId, ...sku } = z.object({
+      actionId: z.string().uuid(), skuId: z.string().min(1).max(128), priceVersion: z.number().int().min(0).max(2_147_483_647),
+    }).strict().parse(request.body)
+    return { data: await buyCreditPackage(await payableScope(request), actionId, sku) }
+  })
+  app.post('/team/credits/top-up/redeem', { preHandler: viewCredits }, async request => {
+    const { actionId } = z.object({ actionId: z.string().uuid() }).strict().parse(request.body)
+    return { data: await redeemCreditBalance(await payableScope(request), actionId) }
   })
 
   app.get('/assignable', { preHandler: requireAuth }, async request => {

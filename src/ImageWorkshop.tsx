@@ -340,7 +340,7 @@ export function ImageAutomationSettings({editable}:{editable:boolean}) {
     </div>}
     {settings && <div className="iw-hero-badges">
       <b id="sku-restyle-title">SKU 图微调</b>
-      <small id="sku-restyle-help">新建批次优先为商品换一个合适的拍摄视角。原图不适合换角度时，调整背景或文字排版。生成后核对款式、颜色、材质、结构和规格文字，未通过会自动重试。共用原图的 SKU 只生成一次，每件商品最多处理 30 张不同原图。</small>
+      <small id="sku-restyle-help">优先微调拍摄角度，也可调整背景或文字排版。生成后直接交给自动上架，效果可人工查看。共用原图的 SKU 只生成一次，每件商品最多处理 30 张不同原图。</small>
       <label className="agent-switch"><input type="checkbox" role="switch" aria-labelledby="sku-restyle-title" aria-describedby="sku-restyle-help" checked={settings.auto_restyle_sku ?? false} disabled={!editable || busy || (!settings.auto_restyle_sku && (!settings.auto_replace || services?.apimart === false))} onChange={e => { if (e.target.checked) { setAgreed(false); setConfirming('sku') } else void save({ autoRestyleSku:false }) }}/><span>{settings.auto_restyle_sku ? '已开启' : '已关闭'}</span></label>
       {!settings.auto_replace && <small>请先开启 AI 图片自动处理；总开关关闭时不创建新的 SKU 微调任务。</small>}
     </div>}
@@ -350,7 +350,7 @@ export function ImageAutomationSettings({editable}:{editable:boolean}) {
     {error && <p className="iw-error"><AlertCircle size={14}/>{error}</p>}
     {confirming && <div className="dialog-layer shop-dialog"><button className="drawer-scrim" aria-label="取消" onClick={() => setConfirming(null)}/><section ref={confirmation} className="shop-modal" role="dialog" aria-modal="true" aria-label={confirming === 'sku' ? '开启 SKU 图微调' : '开启 AI 图片自动处理'}>
       <header><h2>{confirming === 'sku' ? '开启 SKU 图微调' : '开启 AI 图片自动处理'}</h2><button title="关闭" onClick={() => setConfirming(null)}><X size={18}/></button></header>
-      <div className="shop-modal-body">{confirming === 'sku' ? <p>开启后，新图片批次会为每张不同的 SKU 原图额外生成一张微调图，并进行商品与规格文字一致性校验，增加生图、校验费用和处理时间。已在处理的批次沿用原设置。</p> : <p>采集自动上架的每件商品会生成 8 张新图，并上传到店铺相册，耗时约几分钟。</p>}<p>采集自动上架跳过图片水印和品牌 Logo 检查，请确认商品和图片的使用权。</p>
+      <div className="shop-modal-body">{confirming === 'sku' ? <p>开启后，新批次会为每张不同的 SKU 原图额外生成一张微调图。生成后会继续自动上架，商品外观及规格文字可人工核对。</p> : <p>采集自动上架的每件商品会生成 8 张新图，并上传到店铺相册，耗时约几分钟。</p>}<p>采集自动上架跳过图片水印和品牌 Logo 检查，请确认商品和图片的使用权。</p>
         <label className="shop-review-check"><input type="checkbox" checked={agreed} onChange={e => setAgreed(e.target.checked)}/>确认图片资料发送至模型服务并产生费用</label></div>
       <footer><button className="shop-button" onClick={() => setConfirming(null)}>取消</button><button className="shop-button primary" disabled={!agreed || busy} onClick={() => void save(confirming === 'sku' ? { autoRestyleSku:true } : { autoReplace:true }, true)}><Bot size={16}/>开启</button></footer></section></div>}
   </section>

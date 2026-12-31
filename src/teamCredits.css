@@ -11,6 +11,17 @@
 .team-credits-table .credits-debit { color: #933713; }
 .team-credits-table .credits-credit { color: #196247; }
 .team-credits .pager-pages { flex-wrap: wrap; }
+.team-credits-recharge { display: grid; gap: 12px; padding: 16px 20px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); }
+.team-credits-recharge h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 16px; }
+.team-credits-recharge p { margin: 0; color: var(--text-2); }
+.team-credits-recharge .shop-feedback.error { color: #9a3932; }
+.team-credits-recharge-heading, .team-credits-wallet, .team-credits-checkout, .team-credits-plans li { display: flex; align-items: center; gap: 10px 16px; flex-wrap: wrap; }
+.team-credits-recharge-heading, .team-credits-wallet, .team-credits-plans li { justify-content: space-between; }
+.team-credits-wallet strong { color: var(--text); margin-left: 8px; font-size: 18px; font-variant-numeric: tabular-nums; }
+.team-credits-plans { list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 10px; padding: 0; margin: 0; }
+.team-credits-plans li { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.team-credits-plans small { display: block; color: var(--text-2); margin-top: 3px; }
+.team-credits-checkout { border-top: 1px solid var(--line); padding-top: 12px; }
 .credits-mobile-label { display: none; }
 
 @media (max-width: 600px) {

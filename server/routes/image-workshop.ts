@@ -78,8 +78,7 @@ export async function imageWorkshopRoutes(app: FastifyInstance) {
     // Consent is asked when switching on, not again for every later change while it stays on.
     const current = await settingsOf(tenant(request))
     if (input.autoReplace && !current.auto_replace && !input.confirmed) throw new IntegrationError('CONFIRM_REQUIRED', '开启前请确认图片资料发送至模型服务并产生费用。', 400)
-    if (input.autoRestyleSku && !current.auto_restyle_sku && !input.confirmed) throw new IntegrationError('CONFIRM_REQUIRED', '开启 SKU 图微调前请确认额外的生图及一致性校验费用。', 400)
-    if (input.autoReplace && (input.autoRestyleSku ?? current.auto_restyle_sku) && !config.DASHSCOPE_API_KEY) throw new IntegrationError('LLM_NOT_CONFIGURED', 'SKU 图一致性校验服务暂不可用，请联系管理员。', 503)
+    if (input.autoRestyleSku && !current.auto_restyle_sku && !input.confirmed) throw new IntegrationError('CONFIRM_REQUIRED', '开启 SKU 图微调前请确认额外的生图费用。', 400)
     if (input.autoReplace && !apimartConfigured()) throw new IntegrationError('APIMART_NOT_CONFIGURED', '请先在服务器配置 APIMART_API_KEY。', 503)
     for (const badge of input.heroBadges ?? []) checkPrompt(badge)
     const saved = (await db.query(`INSERT INTO image_workshop_settings(tenant_id,auto_replace,auto_restyle_sku,suite_model,suite_quality,hero_badges,enabled_at,revision,updated_by)

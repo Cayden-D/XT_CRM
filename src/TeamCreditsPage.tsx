@@ -2,12 +2,13 @@ import { useEffect, useState } from 'react'
 import { AlertCircle, LoaderCircle, RefreshCw } from 'lucide-react'
 import { request } from './api'
 import Pagination from './Pagination'
+import TeamCreditTopUp from './TeamCreditTopUp'
 import './1688.css'
 import './teamCredits.css'
 
 type CreditEntry = {
   id: string
-  reason: 'publish' | 'refund' | 'adjust'
+  reason: 'publish' | 'refund' | 'adjust' | 'recharge'
   delta: number
   balance_after: number
   created_at: string
@@ -26,7 +27,7 @@ type CreditActivity = {
   pageSize: number
 }
 
-const reasonLabels = { publish: '上品扣费', refund: '积分退回', adjust: '额度调整' }
+const reasonLabels = { publish: '上品扣费', refund: '积分退回', adjust: '额度调整', recharge: '支付宝充值' }
 const pointsFormat = new Intl.NumberFormat('zh-CN')
 const deltaFormat = new Intl.NumberFormat('zh-CN', { signDisplay: 'always' })
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', hour12: false })
@@ -65,6 +66,7 @@ export default function TeamCreditsPage() {
         <div><dt>积分余额</dt><dd><strong>{activity.unlimited ? '不限额度' : pointsFormat.format(activity.credits)}</strong>{!activity.unlimited && ' 积分'}</dd></div>
         {!activity.unlimited && <div><dt>改动图片单价</dt><dd><strong>{pointsFormat.format(activity.perImage)}</strong> 积分 / 张（主图、详情、SKU）</dd></div>}
       </dl>
+      {!activity.unlimited && <TeamCreditTopUp onDelivered={() => setQuery({ page: 1 })} />}
       <section className="team-credits-activity" aria-labelledby="team-credits-records" aria-busy={loading}>
         <h3 id="team-credits-records">积分明细</h3>
         {activity.ledger.length > 0 ? <div className="shop-table-scroll">

@@ -2,11 +2,11 @@ import { useCallback, useEffect, useState } from 'react'
 import { AlertCircle, Check, Coins, LoaderCircle, RefreshCw } from 'lucide-react'
 import { request } from './api'
 
-type Movement = { delta: number; balance_after: number; reason: 'adjust' | 'publish' | 'refund'; note: string | null; created_at: string }
+type Movement = { delta: number; balance_after: number; reason: 'adjust' | 'publish' | 'refund' | 'recharge'; note: string | null; created_at: string }
 type Team = { ownerId: string; name: string; email: string; status: string; unlimited: boolean; members: number; textModel: string; imageModel: string; credits: number; ledger: Movement[] }
 type Teams = { data: Team[]; perImage: number; textModels: string[]; imageModels: { id: string; name: string }[] }
 const message = (cause: unknown) => cause instanceof Error ? cause.message : '操作未完成，请稍后重试。'
-const reasons: Record<Movement['reason'], string> = { adjust: '调整', publish: '上架', refund: '退回' }
+const reasons: Record<Movement['reason'], string> = { adjust: '调整', publish: '上架', refund: '退回', recharge: '支付宝充值' }
 const day = (value: string) => new Date(value).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 
 /**

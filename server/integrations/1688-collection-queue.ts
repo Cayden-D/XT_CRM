@@ -6,7 +6,7 @@ import { IntegrationError } from './1688.js'
 import { createDraftFromProduct } from './1688-drafts.js'
 import { saveCollectedPackage } from './product-attributes.js'
 import { requireListingCredits, teamOf } from './teams.js'
-import { skuRestylePrompt, SKU_RESTYLE_VERSION } from './sku-image-restyle.js'
+import { LEGACY_SKU_REVIEW_ERRORS, skuRestylePrompt, SKU_RESTYLE_VERSION } from './sku-image-restyle.js'
 import { DETAIL_TYPES, LISTING_MAIN_TYPES, SUITE_COPY_VERSION, heroCopy, productFacts, suiteDesign, type GeneratedType } from './image-workshop.js'
 import { defaultBrand } from './brands.js'
 import { heroDesignForShop } from './shop-hero-templates.js'
@@ -21,6 +21,9 @@ import { apimartConfigured } from '../llm/apimart-image.js'
 const IMAGE_WAIT_MS=90*60_000,MAX_AUTO_RESUMES=3,IMAGE_POLL_SECONDS=45,MAX_SKU_PICTURES=30,MAX_UPLOAD_ROUNDS=4,MAX_STORAGE_REVIVALS=3
 type AutoImageSettings = { suite_model: string; suite_quality: string; auto_restyle_sku: boolean }
 const GENERATED:GeneratedType[]=[...LISTING_MAIN_TYPES,...DETAIL_TYPES]
+const priorSkuReview=(field:string,prefix='')=>`(${LEGACY_SKU_REVIEW_ERRORS.map(error=>`starts_with(${field},'${prefix}${error}')`).join(' OR ')})`
+const recoverableImage=(alias='')=>`coalesce((${alias}operation='sku_restyle' AND ${priorSkuReview(alias+'error')})
+  OR (${alias}task_id IS NOT NULL AND (${alias}error LIKE '图片保存到 OSS 失败%' OR ${alias}error LIKE '无法读取已保存的图片%' OR ${alias}error LIKE '生成图片下载失败%')),false)`
 type ImageStep={kind:'wait';message:string}|{kind:'block';message:string}|{kind:'applied';count:number}
 const autoImages=async(tenantId:string)=>{
   const row=(await db.query('SELECT auto_replace,auto_restyle_sku,suite_model,suite_quality FROM image_workshop_settings WHERE tenant_id=$1',[tenantId])).rows[0]
@@ -145,8 +148,7 @@ async function generateListingImages(job:QueueJob,source:Json,variants:Json[],ac
   const design=state.imageBatch||resumeUpload?null:await heroDesignForShop(job.tenant_id,job.connection_id)
   const frame=design?.frame
   const brand=state.imageBatch||resumeUpload?null:await defaultBrand(job.tenant_id,job.connection_id)
-  const storageFailure=`status='failed' AND task_id IS NOT NULL AND
-    (error LIKE '图片保存到 OSS 失败%' OR error LIKE '无法读取已保存的图片%' OR error LIKE '生成图片下载失败%' OR error LIKE 'SKU 图一致性校验暂未完成%')`
+  const storageFailure=`status='failed' AND ${recoverableImage()}`
   if(!state.imageBatch){
     // A new queue attempt may reuse its images only for the same shop and template revision.
     const key=frame?.mode===CUSTOM_HERO_FRAME?frame.key:null
@@ -169,7 +171,8 @@ async function generateListingImages(job:QueueJob,source:Json,variants:Json[],ac
     : settings?GENERATED.length+(settings.auto_restyle_sku?skuImageGroups(variants).length:0):0
   await requireListingCredits(job.tenant_id,actor.id,plannedImages)
   if(state.imageBatch&&Number(state.storageRevivals||0)<MAX_STORAGE_REVIVALS){
-    const revived=(await db.query(`UPDATE image_assets SET status='processing',next_poll_at=now(),lease_until=NULL,error=NULL,updated_at=now()
+    const revived=(await db.query(`UPDATE image_assets SET status=CASE WHEN task_id IS NULL THEN 'pending' ELSE 'processing' END,
+      next_poll_at=now(),lease_until=NULL,error=CASE WHEN operation='sku_restyle' AND ${priorSkuReview('error')} THEN error END,updated_at=now()
       WHERE ${batchScope} AND applied_to IS NULL AND ${storageFailure} RETURNING id`,batchParams)).rows
     if(revived.length){
       state.storageRevivals=Number(state.storageRevivals||0)+1
@@ -184,7 +187,6 @@ async function generateListingImages(job:QueueJob,source:Json,variants:Json[],ac
     facts.shopCopy=design?.copy
     facts.heroCopy=await heroCopy(facts,(await teamOf(job.tenant_id,actor.id)).textModel)
     const skuGroups=settings.auto_restyle_sku?skuImageGroups(variants):[]
-    const team=await teamOf(job.tenant_id,actor.id)
     const client=await db.connect()
     try{
       await client.query('BEGIN')
@@ -197,11 +199,11 @@ async function generateListingImages(job:QueueJob,source:Json,variants:Json[],ac
       }
       for(const group of skuGroups)await client.query(`INSERT INTO image_assets(tenant_id,collected_product_id,batch_id,operation,provider,model,source_url,reference_urls,options,prompt,trigger,created_by)
         VALUES($1,$2,$3,'sku_restyle','apimart',$4,$5,$6,$7,$8,'agent',$9)`,[job.tenant_id,source.id,batch,settings.suite_model,group.url,JSON.stringify([group.url]),
-        JSON.stringify({size:'1:1',quality:settings.suite_quality,resolution:'1k',unchecked:true,listingConnectionId:job.connection_id,skuVariantIds:group.ids,skuLabels:group.labels,skuVariants:group.variants,skuRestyleVersion:SKU_RESTYLE_VERSION,suiteCopyVersion:SUITE_COPY_VERSION,skuTextModel:team.textModel}),skuRestylePrompt(group.labels),actor.id])
+        JSON.stringify({size:'1:1',quality:settings.suite_quality,resolution:'1k',unchecked:true,listingConnectionId:job.connection_id,skuVariantIds:group.ids,skuLabels:group.labels,skuVariants:group.variants,skuRestyleVersion:SKU_RESTYLE_VERSION,suiteCopyVersion:SUITE_COPY_VERSION}),skuRestylePrompt(group.labels),actor.id])
       await client.query('COMMIT')
     }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
     state.imageBatch=batch
-    return {kind:'wait',message:`正在用 AI 生成 ${LISTING_MAIN_TYPES.length} 张主图和 ${DETAIL_TYPES.length} 张详情图${skuGroups.length?`，并微调 ${skuGroups.length} 张 SKU 图（含商品一致性校验）`:''}，完成后自动上传店铺相册并上架。`}
+    return {kind:'wait',message:`正在用 AI 生成 ${LISTING_MAIN_TYPES.length} 张主图和 ${DETAIL_TYPES.length} 张详情图${skuGroups.length?`，并微调 ${skuGroups.length} 张 SKU 图`:''}，完成后自动上传店铺相册并上架。`}
   }
   const rows=(await db.query(`SELECT * FROM image_assets WHERE ${batchScope}`,batchParams)).rows
   const mainAssets=GENERATED.map(type=>rows.find(r=>r.operation===type)).filter(Boolean) as Json[]
@@ -294,7 +296,7 @@ async function processJob(job:QueueJob){
   // Pictures are made with the team's image model (set by the super administrator).
   const auto=settings&&{...settings,suite_model:team.imageModel}
   if((auto||previous.imageBatch||previous.resumeAlbumUpload)&&!previous.generatedImages){
-    const state:Json={sourceTitle:source.title,sourceCategoryId:source.source_category_id,imageBatch:previous.imageBatch,resumeAlbumUpload:previous.resumeAlbumUpload,autoResumes:previous.autoResumes,imageHostResumed:previous.imageHostResumed,uploadRounds:previous.uploadRounds,storageRevivals:previous.storageRevivals,imageWaitSince:previous.imageWaitSince||new Date().toISOString()}
+    const state:Json={sourceTitle:source.title,sourceCategoryId:source.source_category_id,imageBatch:previous.imageBatch,resumeAlbumUpload:previous.resumeAlbumUpload,autoResumes:previous.autoResumes,imageHostResumed:previous.imageHostResumed,skuReviewResumed:previous.skuReviewResumed,uploadRounds:previous.uploadRounds,storageRevivals:previous.storageRevivals,imageWaitSince:previous.imageWaitSince||new Date().toISOString()}
     if(Date.now()-Date.parse(state.imageWaitSince)>IMAGE_WAIT_MS){await finish(job,'blocked',`AI 生图等待超时（${IMAGE_WAIT_MS/60_000} 分钟），请在采集商品的「商品图片」里查看后重新入队。`,state);return}
     const refs=[...new Set([images.main,...images.gallery])].slice(0,4)
     const step=await generateListingImages(job,source,variants,actor,auto,state,refs)
@@ -425,20 +427,27 @@ export async function resumeImageBlockedJobs(tenantId?:string){
     RETURNING j.collected_product_id,j.tenant_id
   ) UPDATE collected_products p SET processing_status='ai_processing' FROM resumed r
     WHERE p.id=r.collected_product_id AND p.tenant_id=r.tenant_id RETURNING p.id`,[tenantId??null])).rows.length
+  const legacyReviewJob=priorSkuReview('j.message','AI 生图失败：')
+  const batchAssets=`a.batch_id=(j.report->>'imageBatch')::uuid AND a.tenant_id=j.tenant_id AND a.collected_product_id=p.id
+    AND a.options->>'listingConnectionId'=j.connection_id::text AND a.options->>'unchecked'='true' AND a.created_at>=p.collected_at`
   const rows=(await db.query(`UPDATE integration_1688_collection_queue_jobs j SET status='queued',phase='screening',attempts=0,available_at=now(),source_updated_at=p.updated_at,
-      message='AI 图片已处理完，自动核对后继续上架。',worker_id=NULL,lease_until=NULL,updated_at=now(),
+      message=CASE WHEN ${legacyReviewJob} THEN '已取消 SKU 图片视觉审核，恢复原批次后继续上架。' ELSE 'AI 图片可继续处理，已重新入队。' END,
+      worker_id=NULL,lease_until=NULL,updated_at=now(),
       report=(j.report-'imageWaitSince'-'uploadRounds'-'storageRevivals')||jsonb_build_object('autoResumes',coalesce((j.report->>'autoResumes')::int,0)+1)
+        ||CASE WHEN ${legacyReviewJob} THEN '{"skuReviewResumed":true}'::jsonb ELSE '{}'::jsonb END
     FROM collected_products p
-    WHERE p.id=j.collected_product_id AND p.product_id IS NULL AND j.status='blocked' AND j.phase='screening' AND j.draft_id IS NULL
-      AND ($1::uuid IS NULL OR j.tenant_id=$1) AND j.updated_at>now()-interval '2 days'
+    WHERE p.id=j.collected_product_id AND p.tenant_id=j.tenant_id AND p.product_id IS NULL
+      AND j.status='blocked' AND j.phase='screening' AND j.product_id IS NULL AND j.draft_id IS NULL
+      AND ($1::uuid IS NULL OR j.tenant_id=$1)
+      AND EXISTS (SELECT 1 FROM collection_listing_shops s WHERE s.tenant_id=j.tenant_id AND s.connection_id=j.connection_id)
       AND (j.message LIKE 'AI 生图%' OR j.message LIKE 'AI 新图上传店铺相册%')
       AND j.report->>'albumErrorCode' IS NULL AND j.message !~ '1688 (接口调用失败（[0-9]+）|错误码 [0-9]+）)'
-      AND coalesce((j.report->>'autoResumes')::int,0)<$2
+      AND (CASE WHEN ${legacyReviewJob} THEN j.report->>'skuReviewResumed' IS DISTINCT FROM 'true'
+        ELSE j.updated_at>now()-interval '2 days' AND coalesce((j.report->>'autoResumes')::int,0)<$2 END)
       AND j.report->>'imageBatch' ~ '^[0-9a-f-]{36}$'
-      AND NOT EXISTS(SELECT 1 FROM image_assets a WHERE a.batch_id=(j.report->>'imageBatch')::uuid AND a.status IN ('pending','processing'))
-      AND (NOT EXISTS(SELECT 1 FROM image_assets a WHERE a.batch_id=(j.report->>'imageBatch')::uuid AND a.status<>'completed')
-        OR EXISTS(SELECT 1 FROM image_assets a WHERE a.batch_id=(j.report->>'imageBatch')::uuid AND a.status='failed' AND a.task_id IS NOT NULL
-          AND (a.error LIKE '图片保存到 OSS 失败%' OR a.error LIKE '无法读取已保存的图片%' OR a.error LIKE '生成图片下载失败%' OR a.error LIKE 'SKU 图一致性校验暂未完成%')))
+      AND EXISTS(SELECT 1 FROM image_assets a WHERE ${batchAssets})
+      AND NOT EXISTS(SELECT 1 FROM image_assets a WHERE ${batchAssets} AND
+        (a.status IN ('pending','processing') OR (a.status='failed' AND NOT ${recoverableImage('a.')})))
     RETURNING j.collected_product_id`,[tenantId??null,MAX_AUTO_RESUMES])).rows
   if(rows.length)await db.query("UPDATE collected_products SET processing_status='ai_processing' WHERE id=ANY($1::uuid[])",[rows.map(r=>r.collected_product_id)])
   return rows.length+albumResumed+hostResumed

@@ -48,7 +48,7 @@ export async function defaultTeam(tenantId: string): Promise<Pick<Team, 'textMod
   return owner ? teamByOwner(tenantId, owner.id) : { textModel: config.QWEN_DEFAULT_MODEL, imageModel: DEFAULT_IMAGE_MODEL }
 }
 
-const insufficient = (credits: number, imageCount: number) => new IntegrationError('CREDITS_INSUFFICIENT', `团队积分不足：本次改动 ${imageCount} 张图片 × ${CREDITS_PER_IMAGE} 积分，需 ${imageCount * CREDITS_PER_IMAGE} 积分，当前剩余 ${credits}。请联系超级管理员调整额度。`, 402)
+const insufficient = (credits: number, imageCount: number) => new IntegrationError('CREDITS_INSUFFICIENT', `团队积分不足：本次改动 ${imageCount} 张图片 × ${CREDITS_PER_IMAGE} 积分，需 ${imageCount * CREDITS_PER_IMAGE} 积分，当前剩余 ${credits}。请前往「我的积分」查看充值方式，或联系超级管理员调整额度。`, 402)
 
 /** Check the actual planned batch before generation; final settlement is based on submitted, applied pictures. */
 export async function requireListingCredits(tenantId: string, userId: string, imageCount: number) {

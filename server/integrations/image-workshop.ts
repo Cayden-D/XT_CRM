@@ -1,4 +1,4 @@
-import { verifySkuRestyle } from './sku-image-restyle.js'
+import { LEGACY_SKU_REVIEW_ERRORS } from './sku-image-restyle.js'
 import { isGviewProductImage } from '../../shared/1688-image-host.js'
 import { randomUUID } from 'node:crypto'
 import sharp from 'sharp'
@@ -352,15 +352,15 @@ async function brandLogoOf(asset: Asset) {
 }
 
 // ---------- worker ----------
-type Asset = { id: string; tenant_id: string; operation: string; provider: string; model: string | null; reference_urls: string[]; source_url: string | null; options: Json; prompt: string | null; status: string; task_id: string | null; attempts: number; created_at: Date }
+type Asset = { id: string; tenant_id: string; operation: string; provider: string; model: string | null; reference_urls: string[]; source_url: string | null; options: Json; prompt: string | null; status: string; task_id: string | null; error: string | null; attempts: number; created_at: Date }
 const GENERATION_ATTEMPTS = 4
 const GENERATION_RETRY_MS = 20 * 60_000
-const retryable = (error: unknown) => error instanceof IntegrationError && ['APIMART_RATE_LIMIT', 'APIMART_NETWORK', 'IMAGE_MODEL_NETWORK', 'IMAGE_MODEL_TIMEOUT', 'APIMART_FAILED', 'APIMART_INVALID', 'APIMART_RESPONSE', 'APIMART_TASK_FAILED', 'SKU_IMAGE_MISMATCH'].includes(error.code)
+const retryable = (error: unknown) => error instanceof IntegrationError && ['APIMART_RATE_LIMIT', 'APIMART_NETWORK', 'IMAGE_MODEL_NETWORK', 'IMAGE_MODEL_TIMEOUT', 'APIMART_FAILED', 'APIMART_INVALID', 'APIMART_RESPONSE', 'APIMART_TASK_FAILED'].includes(error.code)
 /** Failures after the provider finished: the paid result is fetched and saved again instead of generating anew. */
-export const STORAGE_ERRORS = ['OSS_IMAGE_UPLOAD', 'OSS_IMAGE_READ', 'IMAGE_DOWNLOAD_FAILED', 'SKU_IMAGE_CHECK_FAILED']
+export const STORAGE_ERRORS = ['OSS_IMAGE_UPLOAD', 'OSS_IMAGE_READ', 'IMAGE_DOWNLOAD_FAILED']
 const STORAGE_RETRY_MS = 60 * 60_000
 
-async function complete(asset: Asset, png: Buffer, cost?: number) {
+async function complete(asset: Asset, png: Buffer, cost?: number, storedKey?: string) {
   const decoded = await toPng(png)
   let { width, height } = decoded
   const mode = asset.operation === 'suite_hero' ? asset.options.heroFrame : undefined
@@ -374,18 +374,10 @@ async function complete(asset: Asset, png: Buffer, cost?: number) {
   else if (mode === HERO_REFERENCE_FRAME) normalized = await applyHeroReferenceFrame(decoded.png, width, height)
   else if (mode === CUSTOM_HERO_FRAME) normalized = await applyCustomHeroFrame(decoded.png, width, height, await readImage(asset.options.heroFrameKey, asset.tenant_id), asset.options.heroFrameInsets)
   else if (asset.options.brand?.logo) normalized = await applyLogo(decoded.png, await readImage(await brandLogoOf(asset), asset.tenant_id))
-  const key = await storeImage(asset.tenant_id, asset.id, normalized)
-  if (asset.operation === 'sku_restyle') {
-    await verifySkuRestyle(
-      await referenceUrl(asset.tenant_id, asset.reference_urls[0]),
-      await imageUrl(key, asset.tenant_id),
-      asset.options.skuTextModel as QwenModel,
-      asset.options.skuRestyleVersion ?? '1',
-    )
-  }
+  const key = storedKey ?? await storeImage(asset.tenant_id, asset.id, normalized)
   let finding: Finding | undefined
   // Made for automatic listing with AI images on: the owner chose to publish generated pictures without screening.
-  if (asset.options.unchecked) finding = { readable: true, watermark: false, rightsRisk: false, reason: asset.operation === 'sku_restyle' ? '已通过 SKU 商品及规格一致性校验；未检查水印/Logo。' : '未检查：已开启 AI 生图自动上架，生成图不做水印/Logo 复检。' }
+  if (asset.options.unchecked) finding = { readable: true, watermark: false, rightsRisk: false, reason: '自动上架图片已生成，可人工核对。' }
   else try {
     const url = await imageUrl(key, asset.tenant_id)
     const target = asset.options.listingConnectionId ?? assetShop(asset.options)
@@ -395,7 +387,7 @@ async function complete(asset: Asset, png: Buffer, cost?: number) {
   }
   catch { finding = { readable: false, watermark: false, rightsRisk: false, reason: '生成结果未能完成复检，请人工确认后再使用。' } }
   await db.query("UPDATE image_assets SET status='completed',oss_key=$2,width=$3,height=$4,bytes=$5,findings=$6,cost=$7,error=NULL,lease_until=NULL,updated_at=now() WHERE id=$1",
-    [asset.id, key, width, height, normalized.length, JSON.stringify(finding ?? null), cost ?? null])
+    [asset.id, key, width, height, storedKey ? png.length : normalized.length, JSON.stringify(finding ?? null), cost ?? null])
 }
 async function fail(asset: Asset, error: unknown) {
   const message = error instanceof IntegrationError ? error.message : '图片处理失败，请重试。'
@@ -406,7 +398,7 @@ async function fail(asset: Asset, error: unknown) {
   if (retryable(error) && asset.attempts < GENERATION_ATTEMPTS && Date.now() - new Date(asset.created_at).getTime() < GENERATION_RETRY_MS) {
     // A terminal provider task cannot recover by polling its old id. Resubmit only that picture, with the same inputs;
     // network/polling failures keep the accepted task, and storage failures keep the already paid result above.
-    const resubmit = error instanceof IntegrationError && ['APIMART_TASK_FAILED', 'SKU_IMAGE_MISMATCH'].includes(error.code)
+    const resubmit = error instanceof IntegrationError && error.code === 'APIMART_TASK_FAILED'
     const retryMessage = asset.status === 'pending' || resubmit
       ? `${message}（稍后自动重试，第 ${asset.attempts}/${GENERATION_ATTEMPTS - 1} 次）`
       : `${message}（稍后自动查询生成结果）`
@@ -421,6 +413,13 @@ async function fail(asset: Asset, error: unknown) {
 
 async function step(asset: Asset) {
   try {
+    // The old SKU reviewer ran only after writing this private object. Restore it before polling or resubmitting.
+    if (asset.operation === 'sku_restyle' && asset.options.unchecked === true && LEGACY_SKU_REVIEW_ERRORS.some(reason => asset.error?.startsWith(reason))) {
+      const key = keyOf(asset.tenant_id, asset.id)
+      const saved = await readImage(key, asset.tenant_id).catch(() => null)
+      if (saved) { await complete(asset, saved, undefined, key); return }
+      if (!asset.task_id) throw new IntegrationError('OSS_IMAGE_READ', '无法读取已保存的图片，原生图任务号也已丢失。', 502)
+    }
     if (asset.provider === 'qwen') {
       const source = await referenceUrl(asset.tenant_id, asset.reference_urls[0])
       const generated = await generateQwenImage({ model: (asset.model ?? 'qwen-image-3.0') as ImageModel, prompt: asset.prompt!, sourceUrl: source })
