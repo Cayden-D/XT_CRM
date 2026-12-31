@@ -114,16 +114,20 @@ export async function refundListing(tenantId: string, ownerId: string, actorId: 
   const client = await db.connect()
   try {
     await client.query('BEGIN')
-    await lockBill(client, tenantId, draftId)
-    const pending = (await outstanding(client, tenantId, draftId, ownerId))[0]
-    if (pending) {
-      const paid = (await client.query("SELECT image_count,credits_per_image,image_asset_ids FROM team_credit_ledger WHERE tenant_id=$1 AND owner_user_id=$2 AND ref_id=$3 AND reason='publish' ORDER BY created_at DESC,id DESC LIMIT 1", [tenantId, ownerId, draftId])).rows[0]
-      const snapshot = paid?.image_count && paid.image_count * paid.credits_per_image === pending.amount ? { imageCount: paid.image_count, perImage: paid.credits_per_image, assetIds: paid.image_asset_ids } : undefined
-      const row = (await client.query('UPDATE team_ai_settings SET credits=credits+$3,updated_at=now() WHERE tenant_id=$1 AND owner_user_id=$2 RETURNING credits', [tenantId, ownerId, pending.amount])).rows[0]
-      if (row) await ledger(client, tenantId, ownerId, pending.amount, row.credits, 'refund', actorId, draftId, '平台拒绝发布，按原扣费退回积分', snapshot)
-    }
+    await refundOutstandingListing(client, tenantId, actorId, draftId, '平台拒绝发布，按原扣费退回积分', ownerId)
     await client.query('COMMIT')
   } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+}
+
+export async function refundOutstandingListing(client: Queryable, tenantId: string, actorId: string, draftId: string, note: string, ownerId?: string) {
+  await lockBill(client, tenantId, draftId)
+  for (const pending of await outstanding(client, tenantId, draftId, ownerId)) {
+    const owner = pending.owner_user_id
+    const paid = (await client.query("SELECT image_count,credits_per_image,image_asset_ids FROM team_credit_ledger WHERE tenant_id=$1 AND owner_user_id=$2 AND ref_id=$3 AND reason='publish' ORDER BY created_at DESC,id DESC LIMIT 1", [tenantId, owner, draftId])).rows[0]
+    const snapshot = paid?.image_count && paid.image_count * paid.credits_per_image === pending.amount ? { imageCount: paid.image_count, perImage: paid.credits_per_image, assetIds: paid.image_asset_ids } : undefined
+    const row = (await client.query('UPDATE team_ai_settings SET credits=credits+$3,updated_at=now() WHERE tenant_id=$1 AND owner_user_id=$2 RETURNING credits', [tenantId, owner, pending.amount])).rows[0]
+    if (row) await ledger(client, tenantId, owner, pending.amount, row.credits, 'refund', actorId, draftId, note, snapshot)
+  }
 }
 
 /** Reads the team's balance and a page of its ledger from the same snapshot. */

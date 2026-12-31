@@ -4,7 +4,7 @@ import { generateQwenText, type LlmMessage } from '../llm/qwen.js'
 import { IntegrationError } from './1688.js'
 import { attributeCategoryDefaults, normalizeAttributeUnit } from './1688-collected-attributes.js'
 import { publishingImages } from './1688-agent.js'
-import {categoryValue,numericAttribute} from '../../shared/1688-category-values.js'
+import { categoryEmpty, categoryValue, isBrandAttribute, isEmptyBrandValue, numericAttribute } from '../../shared/1688-category-values.js'
 
 type Json = Record<string, any>
 export type AttributeFacts = { title: string; text: string; attributes: Record<string, string>; category: string | null; ownBrand?: string | null }
@@ -18,8 +18,6 @@ type Patch = { values: Json; filled: FilledAttribute[]; refused: RefusedAttribut
 const REFUSED = /证书|证号|认证|许可|备案|批准|批文|注册证|检测报告|检验报告|质检|执行标准|条形码|条码|UPC|EAN|GTIN|批号|专利号|生产日期|保质期|生产企业|生产厂家|厂名|厂址|3C|CCC/i
 // A statement about how the shop may sell the goods. Without an explicit source value the only safe answer is "no".
 const DECLARATION = /专利|授权|跨境|出口|专供|加工定制|代工|贴牌|进口|保税|OEM/i
-export const BRAND_FIELD = /品牌/
-const NEUTRAL_BRAND = /^(无品牌|无|其他|其它|other|oem)$/i
 const OTHER_OPTION = /^(其它|其他)$/
 const MEASURED = /功率|电压|电流|容量|转速|风量|气压|流量|重量|净重|毛重|尺寸|长度|宽度|高度|直径/
 const PLACEHOLDER = /^(详情可咨询客服|详情咨询客服|请咨询客服|咨询客服|详询|暂无|未知|不详|待定|无法确定|[-—]+)$/
@@ -29,7 +27,6 @@ const normalized = (value: unknown) => String(value ?? '').trim().toLocaleLowerC
 const fieldsOf = (schema: Json): Json[] => schema.data?.catProp?.fields?.readonly||schema.data?.catProp?.fields?.visible===false?[]:schema.data?.catProp?.fields?.dataSource || []
 const editable = (field: Json) => Boolean(field?.name) && !field.readonly && field.visible !== false
 const hasOptions = (field: Json) => Array.isArray(field.dataSource) && field.dataSource.length > 0
-const isEmpty = (value: unknown) => value == null || value === '' || (Array.isArray(value) && !value.length) || (typeof value === 'object' && !Array.isArray(value) && (value as Json).value == null)
 const shown = (value: unknown): string => Array.isArray(value) ? value.map(shown).join('、') : value && typeof value === 'object' ? String((value as Json).text ?? '') : String(value ?? '')
 
 const proposalSchema = z.object({
@@ -73,19 +70,15 @@ function choose(field: Json, text: string) {
 function ruled(field: Json, facts: AttributeFacts): { value?: unknown; refused?: string; reason?: string } | undefined {
   const label = String(field.label || field.name)
   if (REFUSED.test(label)) return { refused: '涉及资质、编号或厂家信息，AI 不代填，请人工提供' }
-  if (BRAND_FIELD.test(label)) {
+  if (isBrandAttribute(field)) {
     if (facts.ownBrand) {
-      const own = facts.ownBrand, reason = '使用本店默认品牌'
-      if (!hasOptions(field)) return { value: own, reason }
-      const listed = (field.dataSource as Json[]).find(o => normalized(o.text) === normalized(own))
-      if (listed) return { value: { value: listed.value, text: listed.text }, reason }
-      if (field.customizable === true) return { value: { value: -1, text: own, custom: true }, reason }
+      const own = facts.ownBrand
+      const listed = categoryValue(field, own).value
+      const custom = field.customizable === true ? categoryValue(field, { value: -1, text: own, custom: true }).value : undefined
+      const value = listed ?? custom
+      if (value !== undefined) return { value, reason: '使用本店默认品牌' }
     }
-    if (!hasOptions(field)) return { value: '无品牌', reason: '来源没有可用品牌，按无品牌填写' }
-    const neutral = (field.dataSource as Json[]).filter(o => NEUTRAL_BRAND.test(String(o.text ?? '').trim())).sort((a, b) => Number(b.text === '无品牌') - Number(a.text === '无品牌'))[0]
-    if (neutral) return { value: { value: neutral.value, text: neutral.text }, reason: '来源没有可用品牌，选择中性选项' }
-    if (field.customizable === true) return { value: { value: -1, text: '无品牌', custom: true }, reason: '来源没有可用品牌，按无品牌填写' }
-    return { refused: '品牌选项里没有“无品牌”类选项，AI 不代选他人品牌' }
+    return { value: {}, reason: '没有可用品牌，按空对象提交' }
   }
   if (DECLARATION.test(label)) {
     const no = (field.dataSource as Json[] | undefined)?.find(o => ['否', '无'].includes(String(o.text ?? '').trim()))
@@ -162,7 +155,7 @@ async function patchFields(fields: Json[], system: string, payload: Json, facts:
     if (!rule) { forModel.push(field); continue }
     if (rule.refused) { out.refused.push({ name: field.name, label, reason: rule.refused }); continue }
     out.values[field.name] = rule.value
-    out.filled.push({ name: field.name, label, value: shown(rule.value), evidence: 'rule', reason: rule.reason || '' })
+    out.filled.push({ name: field.name, label, value: isEmptyBrandValue(field, rule.value) ? '{}' : shown(rule.value), evidence: 'rule', reason: rule.reason || '' })
   }
   if (!forModel.length) return out
   // Bound response size: large categories are completed in small batches instead of losing the tail to truncation.
@@ -194,18 +187,28 @@ export async function fillRequiredAttributes(schema: Json, values: Json, facts: 
   // Brand, declarations and credentials keep their existing dedicated handling.
   const sourced = attributeCategoryDefaults(schema, facts.attributes)
   for (const field of fieldsOf(schema)) {
-    if (!editable(field) || !isEmpty(catProp[field.name]) || ruled(field, facts) || isEmpty(sourced[field.name])) continue
+    if (!editable(field)) continue
+    const selected = catProp[field.name]
+    if (isBrandAttribute(field) && !categoryEmpty(selected, field)) {
+      const { value } = categoryValue(field, selected)
+      // Legacy automatic filling could leave a synthetic text or custom “无品牌”.
+      const legacyPlaceholder = shown(selected).trim() === '无品牌' &&
+        (typeof value !== 'object' || (value as Json).custom === true)
+      if (value === undefined || legacyPlaceholder) delete catProp[field.name]
+      else catProp[field.name] = value
+    }
+    if (!categoryEmpty(catProp[field.name], field) || ruled(field, facts) || categoryEmpty(sourced[field.name], field)) continue
     catProp[field.name] = sourced[field.name]
     filled.push({ name: field.name, label: String(field.label || field.name), value: shown(sourced[field.name]), evidence: 'attributes', reason: '从已采集属性直接匹配填写' })
   }
-  const fields = fieldsOf(schema).filter(f => editable(f) && isEmpty(catProp[f.name]))
+  const fields = fieldsOf(schema).filter(f => editable(f) && categoryEmpty(catProp[f.name], f))
   if (!fields.length) return { values: { ...values, catProp }, filled, refused: [] as RefusedAttribute[] }
   const system = `你是1688商品类目属性填写员，根据商品标题、已采集属性、类目和图片填写 fields 列出的必填及选填属性，二者都要逐项检查。只输出 JSON {"fields":[{"name":"字段name","values":["取值"],"evidence":"title","confidence":0.9,"reason":"依据"}],"cannot":[{"name":"字段name","reason":"缺什么"}]}。${RULES}`
   const patch = await patchFields(fields, system, { product: facts }, facts, pictures)
   Object.assign(catProp, patch.values)
   filled.push(...patch.filled)
   let refused = patch.refused
-  const remaining = fields.filter(f => isEmpty(catProp[f.name]) && !ruled(f, facts))
+  const remaining = fields.filter(f => categoryEmpty(catProp[f.name], f) && !ruled(f, facts))
   if (remaining.length) {
     const retry = await patchFields(remaining, system + '这是漏项补填复核，必须逐项返回取值或具体缺失原因，重新核对所有采集属性和图片。', { product: facts, previousMissing: refused }, facts, pictures)
     Object.assign(catProp, retry.values)
@@ -220,7 +223,7 @@ export async function estimateMissingRequiredAttributes(schema: Json, values: Js
   const catProp = { ...values.catProp }, filled: FilledAttribute[] = []
   let refused: RefusedAttribute[] = []
   for (let attempt = 0; attempt < 2; attempt++) {
-    const fields = fieldsOf(schema).filter(f => editable(f) && f.required && isEmpty(catProp[f.name]) && !ruled(f, facts))
+    const fields = fieldsOf(schema).filter(f => editable(f) && f.required && categoryEmpty(catProp[f.name], f) && !ruled(f, facts))
     if (!fields.length) break
     const patch = await patchFields(fields, `你是1688商品类目属性填写员，正在自动重试缺失必填属性。逐项补齐 fields。只输出 JSON {"fields":[{"name":"字段name","values":["取值"],"evidence":"estimated","confidence":0.5,"reason":"推测依据"}],"cannot":[]}。${RULES}`, { product: facts, attempt: attempt + 1, previousMissing: refused }, facts, pictures, fields.map(f => f.name))
     Object.assign(catProp, patch.values)
@@ -240,10 +243,10 @@ export function isAttributeRejection(error: unknown): error is IntegrationError 
 /** Reads the platform's reason and corrects only what may change: AI-written attributes, ones the platform names, empty ones, the title. */
 export async function repairRejectedAttributes(schema: Json, values: Json, facts: AttributeFacts, pictures: string[], error: IntegrationError, aiFilled: string[]) {
   const detail = error.detail ?? ''
-  const fields = fieldsOf(schema).filter(f => editable(f) && (isEmpty(values.catProp?.[f.name]) || aiFilled.includes(f.name) || (f.label && detail.includes(f.label))))
+  const fields = fieldsOf(schema).filter(f => editable(f) && (categoryEmpty(values.catProp?.[f.name], f) || aiFilled.includes(f.name) || (f.label && detail.includes(f.label))))
   const limit = titleLimit(schema), currentTitle = String(values.title || '')
-  const current = Object.fromEntries(fieldsOf(schema).filter(f => !isEmpty(values.catProp?.[f.name])).map(f => [f.label || f.name, shown(values.catProp[f.name])]))
-  const estimateNames = fields.filter(f => !ruled(f, facts) && ((f.required && isEmpty(values.catProp?.[f.name])) || (/必填|不能为空|未填|缺少|必须填写/.test(detail) && f.label && detail.includes(f.label)))).map(f => f.name)
+  const current = Object.fromEntries(fieldsOf(schema).filter(f => !categoryEmpty(values.catProp?.[f.name], f)).map(f => [f.label || f.name, shown(values.catProp[f.name])]))
+  const estimateNames = fields.filter(f => !ruled(f, facts) && ((f.required && categoryEmpty(values.catProp?.[f.name], f)) || (/必填|不能为空|未填|缺少|必须填写/.test(detail) && f.label && detail.includes(f.label)))).map(f => f.name)
   const patch = await patchFields(fields, `你是1688商品发布修复员。平台拒绝了这次发布，请根据 platformError 判断原因，并只修改真正导致拒绝的内容。只输出 JSON {"diagnosis":"一句话说明原因","title":"仅在标题导致拒绝时填写，只能精简","fields":[{"name":"字段name","values":["取值"],"evidence":"title","confidence":0.9,"reason":"依据"}],"cannot":[{"name":"字段name","reason":"缺什么"}]}。fields 中与拒绝无关的字段不要返回。${RULES}`, { platformError: { code: error.code, detail: detail || null }, currentTitle, titleLimit: limit, currentAttributes: current, product: facts }, facts, pictures, estimateNames)
   const changes = Object.entries(patch.values).filter(([name, value]) => JSON.stringify(value) !== JSON.stringify(values.catProp?.[name]))
   const next: Json = { ...values, catProp: { ...values.catProp, ...Object.fromEntries(changes) } }

@@ -1,18 +1,20 @@
 import { BulkBar,PickBox,useSelection } from './BulkSelect'
 import { useCallback,useEffect,useState } from 'react'
 import Pagination,{ useDebounced } from './Pagination'
-import { AlertCircle,Bot,Database,Download,ExternalLink,Inbox,KeyRound,RefreshCw,Search,SearchX,Trash2,TriangleAlert,X } from 'lucide-react'
+import { AlertCircle,Bot,ClipboardList,Database,Download,ExternalLink,Inbox,KeyRound,RefreshCw,Search,SearchX,Trash2,TriangleAlert,X } from 'lucide-react'
 import { ApiError,COLLECTOR_EXTENSION_URL,COLLECTOR_SCRIPT_URL,deleteCollectedProduct,getCollectedProduct,getCollectedProducts,type CollectedProductCard,type CollectedProductDetail,type CollectionFacets,type CollectionStage,type SessionUser } from './api'
 import CollectionPromotion from './CollectionPromotion'
 import CollectionSkuPanel from './CollectionSkuPanel'
-import { cancelQueuedCollectedProduct, enqueueCollectedProduct, retryCollectedProducts } from './1688Api'
+import { cancelQueuedCollectedProduct, enqueueCollectedProduct, getPublishDraft, retryCollectedProducts, type PublishDraft } from './1688Api'
+import { DraftEditor } from './1688Page'
 import { ProductImagesPanel } from './ImageWorkshop'
 
 const money=(value:string|number)=>new Intl.NumberFormat('zh-CN',{style:'currency',currency:'CNY',maximumFractionDigits:2}).format(Number(value))
 const queueNames:Record<NonNullable<CollectedProductCard['queue_status']>,string>={queued:'排队中',processing:'Agent 处理中',blocked:'需核对',failed:'处理失败',published:'已发布',unknown:'结果待核对',cancelled:'已取消'}
 const stageNames:Record<CollectionStage,string>={pending:'待处理',queue:'队列中',attention:'需核对',promoted:'已转正式产品',published:'已发布'}
 const collectionStatus=(item:CollectedProductCard)=>item.stage==='published'?stageNames.published:item.queue_status&&item.queue_status!=='cancelled'?queueNames[item.queue_status]:stageNames[item.stage]
-const canRetryCollection=(item:CollectedProductCard)=>item.stage!=='published'&&(item.queue_status==='blocked'||item.queue_status==='failed'||item.queue_status==='cancelled')
+const needsPublishReview=(item:CollectedProductCard)=>item.queue_status==='unknown'||item.publish_draft_status==='unknown'||item.publish_draft_status==='submitting'
+const canRetryCollection=(item:CollectedProductCard)=>item.stage!=='published'&&!needsPublishReview(item)&&(item.queue_status==='blocked'||item.queue_status==='failed'||item.queue_status==='cancelled')
 const priceText=(item:CollectedProductCard)=>item.min_price==null?'价格待确认':Number(item.min_price)===Number(item.max_price)?money(item.min_price):`${money(item.min_price)} 起`
 /** "3 分钟前" up to a week, then the date. */
 export function ago(value:string){const minutes=Math.round((Date.now()-Date.parse(value))/60000);if(minutes<1)return '刚刚';if(minutes<60)return `${minutes} 分钟前`;if(minutes<1440)return `${Math.floor(minutes/60)} 小时前`;if(minutes<10080)return `${Math.floor(minutes/1440)} 天前`;return new Date(value).toLocaleDateString('zh-CN')}
@@ -24,6 +26,8 @@ export default function ProductCollectionsPage({user}:{user:SessionUser}){
  const canCreate=(user.permissions||[]).some(p=>p==='*'||p==='product:*'||p==='product:create')
  const canDelete=(user.permissions||[]).some(p=>p==='*'||p==='collection:*'||p==='collection:delete')
  const canRetry=(user.permissions||[]).some(p=>p==='*'||p==='integration:*'||p==='integration:publish')
+ const canReadDraft=(user.permissions||[]).some(p=>p==='*'||p==='integration:*'||p==='integration:read')
+ const [draft,setDraft]=useState<PublishDraft|null>(null),[openingDraft,setOpeningDraft]=useState('')
  const [retrying,setRetrying]=useState(false)
  const [collections,setCollections]=useState<CollectedProductCard[]>([]),[facets,setFacets]=useState<CollectionFacets>(emptyFacets),[total,setTotal]=useState(0),[loaded,setLoaded]=useState(false),[loading,setLoading]=useState(true),[error,setError]=useState(''),[notice,setNotice]=useState(''),[search,setSearch]=useState(''),[collectionDetail,setCollectionDetail]=useState<CollectedProductDetail|null>(null),[collectorSetup,setCollectorSetup]=useState(false),[deletingCollection,setDeletingCollection]=useState<CollectedProductCard|null>(null)
  const [stage,setStage]=useState<CollectionStage|''>(''),[source,setSource]=useState<''|'1688'|'alibaba'>(''),[page,setPage]=useState(1),[pageSize,setPageSize]=useState(24)
@@ -35,12 +39,18 @@ export default function ProductCollectionsPage({user}:{user:SessionUser}){
  useEffect(()=>{void load()},[load])
  useEffect(()=>{const refresh=()=>{void load()};window.addEventListener('focus',refresh);return()=>window.removeEventListener('focus',refresh)},[load])
  const filtered=Boolean(query||stage||source)
- const selectable=collections.filter(item=>canDelete||(canRetry&&canRetryCollection(item)))
+ const selectable=collections.filter(item=>!needsPublishReview(item)&&(canDelete||(canRetry&&canRetryCollection(item))))
  const selection=useSelection(selectable.map(c=>c.id))
  const retryIds=canRetry?selectable.filter(item=>selection.has(item.id)&&canRetryCollection(item)).map(item=>item.id):[]
  const changePage=(next:number)=>{setPage(next);document.querySelector('.catalog-head')?.scrollIntoView({behavior:'smooth',block:'start'})}
  async function cancelQueue(item:CollectedProductCard){setCancelBusy(true);try{await cancelQueuedCollectedProduct(item.id);setCancelling(null);setNotice('已取消排队，可以重新入队或删除采集记录');await load()}catch(cause){setCancelling(null);setNotice(cause instanceof Error?cause.message:'取消排队失败。')}finally{setCancelBusy(false)}}
  async function removeCollection(item:CollectedProductCard){try{await deleteCollectedProduct(item.id);setNotice('采集记录已删除');await load()}catch(cause){setNotice(cause instanceof Error?cause.message:'删除采集记录失败。')}finally{setDeletingCollection(null)}}
+ async function openDraft(draftId:string){
+  setOpeningDraft(draftId)
+  try{setDraft((await getPublishDraft(draftId)).data)}
+  catch(cause){setNotice(cause instanceof Error?cause.message:'发布草稿读取失败。')}
+  finally{setOpeningDraft('')}
+ }
  async function openCollection(item:CollectedProductCard){try{setCollectionDetail((await getCollectedProduct(item.id)).data)}catch(cause){setError(cause instanceof Error?cause.message:'采集详情加载失败。')}}
  async function enqueue(item:CollectedProductDetail){try{await enqueueCollectedProduct(item.product.id);setCollectionDetail(null);setNotice('已加入 Agent 队列');await load()}catch(cause){setError(cause instanceof Error?cause.message:'加入队列失败。')}}
  async function retryOne(item:CollectedProductCard){if(retrying)return;setRetrying(true);try{const {data}=await retryCollectedProducts([item.id]);setNotice(data.queued.length?'已重新入队': '当前无法重试，请在上架队列核对店铺授权、队列开关或发布草稿状态。');await load()}catch(cause){setNotice(cause instanceof Error?cause.message:'重新入队失败。')}finally{setRetrying(false)}}
@@ -74,7 +84,9 @@ export default function ProductCollectionsPage({user}:{user:SessionUser}){
    {(retryIds.length>0||retrying)&&<button className="bulk-retry" disabled={retrying} onClick={()=>void retrySelected()}><RefreshCw size={14} className={retrying?'spin':''} aria-hidden="true"/>{retrying?'正在重新入队…':`批量重试（${retryIds.length}）`}</button>}
   </BulkBar>}
   {!error&&loaded&&collections.length>0&&<section className={`card-grid ${loading?'is-loading':''}`}>{collections.map(item=>{
-   const pickable=canDelete||(canRetry&&canRetryCollection(item))
+   const review=needsPublishReview(item)
+   const draftId=item.publish_draft_id
+   const pickable=!review&&(canDelete||(canRetry&&canRetryCollection(item)))
    return <article key={item.id} className={`goods-card ${pickable?'selectable':''} ${selection.has(item.id)?'picked':''}`}>{pickable&&<PickBox selection={selection} id={item.id} label={item.title}/>}
    <button className="goods-media" onClick={()=>void openCollection(item)} aria-label={`查看 ${item.title}`}><Database size={28}/>{item.main_image_url&&<img src={item.main_image_url} alt="" loading="lazy" referrerPolicy="no-referrer" onError={e=>{e.currentTarget.style.display='none'}}/>}
     <span className="goods-source">{item.source==='1688'?'1688':'Alibaba'}</span><span className={`goods-stage stage-${item.stage}`}>{collectionStatus(item)}</span></button>
@@ -86,13 +98,15 @@ export default function ProductCollectionsPage({user}:{user:SessionUser}){
    </div>
    <footer className="goods-foot"><span title={new Date(item.collected_at).toLocaleString('zh-CN')}>{item.collector_name?`${item.collector_name} · `:''}{ago(item.collected_at)}</span>
     {canRetry&&canRetryCollection(item)&&<button className="goods-icon" disabled={retrying} onClick={()=>void retryOne(item)} aria-label={`重新入队 ${item.title}`} title="重新入队"><RefreshCw size={15}/></button>}
+    {canReadDraft&&draftId&&(review||canRetryCollection(item))&&<button className={`goods-icon ${review?'collection-review-action':''}`} disabled={Boolean(openingDraft)} onClick={()=>void openDraft(draftId)} aria-label={`${review?'核对上架结果':'打开发布草稿'} ${item.title}`} title={review?'核对上架结果':'打开发布草稿'}><ClipboardList size={15}/>{review&&'核对上架结果'}</button>}
     {canRetry&&item.queue_status==='queued'&&<button className="goods-icon" onClick={()=>setCancelling(item)} aria-label={`取消排队 ${item.title}`} title="取消排队"><X size={15}/></button>}
-    {canDelete&&<button className="goods-icon" onClick={()=>setDeletingCollection(item)} aria-label={`删除 ${item.title}`} title="删除"><Trash2 size={15}/></button>}</footer>
+    {canDelete&&!review&&<button className="goods-icon" onClick={()=>setDeletingCollection(item)} aria-label={`删除 ${item.title}`} title="删除"><Trash2 size={15}/></button>}</footer>
   </article>})}</section>}
   {!error&&loaded&&<Pagination page={page} pageSize={pageSize} total={total} onPage={changePage} onPageSize={setPageSize} unit="件"/>}
   {collectionDetail&&<><CollectionPreview detail={collectionDetail} user={user} onClose={()=>setCollectionDetail(null)}/><div className="collection-promote-actions">{canCreate&&!collectionDetail.product.product_id&&!['queued','processing','unknown'].includes(collectionDetail.product.queue_status||'')&&<button className="shop-button" onClick={()=>{setPromoting(collectionDetail);setCollectionDetail(null)}}>审核并创建正式产品</button>}{collectionDetail.product.source==='1688'&&!collectionDetail.product.product_id&&!collectionDetail.product.queue_status&&<button className="shop-button primary" onClick={()=>void enqueue(collectionDetail)}><Bot size={16}/>加入 Agent 队列</button>}</div></>}
   {promoting&&<CollectionPromotion detail={promoting} close={()=>setPromoting(null)} saved={()=>{setPromoting(null);setNotice('正式产品已创建，可在「发布草稿」中上架');void load()}}/>}
   {collectorSetup&&<CollectorSetup onClose={()=>setCollectorSetup(false)} onNotice={setNotice}/>}
+  {draft&&<DraftEditor initial={draft} targetName={draft.display_name||'目标店铺'} canPublish={canRetry} close={()=>setDraft(null)} saved={()=>void load()}/>}
   {cancelling&&<Confirm title="取消这个商品的排队？" text={`“${cancelling.title}”停止等待自动上架，已保存的资料和图片保留。`} busy={cancelBusy} action={cancelBusy?'正在取消…':'取消排队'} close={()=>{if(!cancelBusy)setCancelling(null)}} confirm={()=>{if(!cancelBusy)void cancelQueue(cancelling)}}/>}
   {deletingCollection&&<Confirm title="删除这条采集记录？" text={`“${deletingCollection.title}”及其 SKU 快照将被永久删除；尚未开始的排队任务会一并取消。`} action="删除记录" close={()=>setDeletingCollection(null)} confirm={()=>void removeCollection(deletingCollection)}/>}
  </div>

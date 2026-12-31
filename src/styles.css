@@ -247,6 +247,7 @@ button:focus-visible, textarea:focus-visible { outline:3px solid rgba(58,122,221
 .goods-foot > div { display:flex; gap:2px; flex-shrink:0; }
 .goods-icon { width:32px; height:32px; border:0; border-radius:8px; background:transparent; color:#7d9097; display:grid; place-items:center; cursor:pointer; flex-shrink:0; }
 .goods-icon:hover { background:#eef5f4; color:#0d7c6e; }
+.goods-icon.collection-review-action { display:inline-flex; align-items:center; gap:4px; width:auto; padding:0 6px; color:var(--brand); white-space:nowrap; font:inherit; }
 .goods-foot .goods-icon[title="删除"]:hover { background:#fdeeea; color:#b4412f; }
 
 .card-skeleton { border:1px solid var(--line); border-radius:12px; background:#fff; overflow:hidden; padding-bottom:14px; }

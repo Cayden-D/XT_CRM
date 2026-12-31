@@ -12,7 +12,8 @@ import { collectedCategoryDefaults } from '../integrations/1688-collected-attrib
 import { fillFromProductData, loadProductData } from '../integrations/product-attributes.js'
 import { loadReviewedVariants } from '../integrations/1688-collected-skus.js'
 import { defaultBrand, otherShopBrandNames, ownBrandNames } from '../integrations/brands.js'
-import { attributeFacts, attributePictures, BRAND_FIELD, fillRequiredAttributes, estimateMissingRequiredAttributes, isAttributeRejection, repairRejectedAttributes, type AttributeFillReport } from '../integrations/1688-attribute-fill.js'
+import { attributeFacts, attributePictures, fillRequiredAttributes, estimateMissingRequiredAttributes, isAttributeRejection, repairRejectedAttributes, type AttributeFillReport } from '../integrations/1688-attribute-fill.js'
+import { categoryEmpty, categoryFields, isBrandAttribute } from '../../shared/1688-category-values.js'
 import { validatePublishBody } from './1688.js'
 import {refreshAgentCategoryRules} from '../integrations/1688-category-rules.js'
 
@@ -78,9 +79,11 @@ export async function runAgentDraft(request:Pick<FastifyRequest,'params'|'body'|
 async function agentDraft(request:Pick<FastifyRequest,'params'|'body'|'authUser'|'id'>,publish:Publisher,queue?:{id:string;workerId:string}){
     const {id}=idSchema.parse(request.params),{revision}=z.object({revision:z.number().int().positive()}).parse(request.body)
     const tenant=request.authUser.tenantId
-    let draft=(await db.query('SELECT * FROM integration_1688_publish_drafts WHERE id=$1 AND tenant_id=$2',[id,tenant])).rows[0]
+    let draft=(await db.query(`SELECT d.*,EXISTS(SELECT 1 FROM integration_1688_collection_queue_jobs j
+      WHERE j.draft_id=d.id AND j.tenant_id=d.tenant_id AND j.status='unknown') AS queue_result_pending
+      FROM integration_1688_publish_drafts d WHERE d.id=$1 AND d.tenant_id=$2`,[id,tenant])).rows[0]
     if(!draft)throw new IntegrationError('NOT_FOUND','发布草稿不存在。',404)
-    if(draft.revision!==revision||!['draft','failed'].includes(draft.status))throw new IntegrationError('DRAFT_CONFLICT','草稿已变化或不能发布。',409)
+    if(draft.revision!==revision||draft.queue_result_pending||!['draft','failed'].includes(draft.status))throw new IntegrationError('DRAFT_CONFLICT','草稿已变化或不能发布。',409)
     const settings=(await db.query('SELECT * FROM integration_1688_agent_settings WHERE connection_id=$1 AND tenant_id=$2',[draft.connection_id,tenant])).rows[0]
     if(!settings?.enabled)throw new IntegrationError('AGENT_DISABLED','请先在“设置 → 自动上架”开启该店铺 Agent 上品。',409)
     const product=(await db.query("SELECT * FROM products WHERE id=$1 AND tenant_id=$2 AND status='active' AND deleted_at IS NULL",[draft.product_id,tenant])).rows[0]
@@ -99,18 +102,21 @@ async function agentDraft(request:Pick<FastifyRequest,'params'|'body'|'authUser'
       const foreign=new Set(foreignNames.map(name=>name.toLowerCase()))
       const current=await fillPublishTemplate(tenant,draft.platform_schema,fillFromProductData(draft.platform_schema,draft.data_body.formValues,await loadProductData(tenant,product.id)))
       const catProp={...(current.catProp||{})}
-      for(const field of draft.platform_schema.data?.catProp?.fields?.dataSource||[]){
-        if(!BRAND_FIELD.test(String(field.label||'')))continue
-        const elsewhere=(value:unknown)=>{
-          const selection=value&&typeof value==='object'?value as {value?:unknown;text?:unknown}:null
-          const id=selection?selection.value:value
-          const label=selection?.text??field.dataSource?.find((option:{value:unknown;text?:string})=>String(option.value)===String(id))?.text??id
-          return foreign.has(String(label??'').trim().toLowerCase())
+      for(const field of categoryFields(draft.platform_schema)){
+        const name=field.name
+        let fallback=defaults[name]
+        if(isBrandAttribute(field)){
+          const elsewhere=(value:unknown)=>{
+            const selection=value&&typeof value==='object'?value as {value?:unknown;text?:unknown}:null
+            const id=selection?selection.value:value
+            const label=selection?.text??field.dataSource?.find((option:{value:unknown;text?:string})=>String(option.value)===String(id))?.text??id
+            return foreign.has(String(label??'').trim().toLowerCase())
+          }
+          if(ownBrand||elsewhere(fallback))fallback=undefined
+          if(elsewhere(catProp[name]))delete catProp[name]
         }
-        if(ownBrand||elsewhere(defaults[field.name]))delete defaults[field.name]
-        if(elsewhere(catProp[field.name]))delete catProp[field.name]
+        if(fallback!==undefined&&categoryEmpty(catProp[name],field))catProp[name]=fallback
       }
-      for(const [name,value] of Object.entries(defaults))if(catProp[name]==null||catProp[name]===''||(Array.isArray(catProp[name])?catProp[name].length===0:typeof catProp[name]==='object'&&catProp[name].value==null))catProp[name]=value
       // Only the destination's own brands are exempt from source-name removal.
       const avoid=sourceNames(source,product,ownNames)
       let formValues=await prepareAgentFields(draft.platform_schema,{...current,catProp},product,reviewed,avoid)

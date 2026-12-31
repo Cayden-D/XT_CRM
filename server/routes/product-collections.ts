@@ -127,11 +127,12 @@ export async function productCollectionRoutes(app:FastifyInstance){
     if(source){values.push(source);where.push(`cp.source=$${values.length}`)}
     if(status){values.push(status);where.push(`cp.processing_status=$${values.length}`)}
     const base=`SELECT cp.id,cp.source,cp.source_product_id,cp.source_url,cp.title,cp.main_image_url,cp.seller_name,cp.processing_status,cp.product_id,cp.collected_at,cp.updated_at,cp.currency,cp.price_min,cp.price_max,cp.attributes,
-        u.display_name AS collector_name,q.status AS queue_status,q.message AS queue_message,${stageSql} AS stage,
+        u.display_name AS collector_name,q.status AS queue_status,q.message AS queue_message,q.draft_id AS publish_draft_id,d.status AS publish_draft_status,${stageSql} AS stage,
         (SELECT count(*)::int FROM collected_product_variants v WHERE v.collected_product_id=cp.id) AS variant_count,
         (SELECT min(price) FROM collected_product_variants v WHERE v.collected_product_id=cp.id) AS min_price,(SELECT max(price) FROM collected_product_variants v WHERE v.collected_product_id=cp.id) AS max_price
       FROM collected_products cp LEFT JOIN users u ON u.id=cp.collected_by
-      LEFT JOIN LATERAL (SELECT status,message FROM integration_1688_collection_queue_jobs WHERE collected_product_id=cp.id ORDER BY created_at DESC LIMIT 1) q ON true
+      LEFT JOIN LATERAL (SELECT status,message,draft_id FROM integration_1688_collection_queue_jobs WHERE collected_product_id=cp.id AND tenant_id=cp.tenant_id ORDER BY created_at DESC LIMIT 1) q ON true
+      LEFT JOIN integration_1688_publish_drafts d ON d.id=q.draft_id AND d.tenant_id=cp.tenant_id
       WHERE ${where.join(' AND ')}`
     const listValues=[...values];let filter=''
     if(stage){listValues.push(stage);filter=`WHERE stage=$${listValues.length}`}

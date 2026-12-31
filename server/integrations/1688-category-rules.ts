@@ -35,7 +35,7 @@ export function reconcileCategoryValues(previous:Json,current:Json,values:Json){
   // Ambiguous old fields cannot be silently moved to a new attribute.
   if(candidates.length!==1)continue
   const prior=candidates[0],input=values.catProp?.[prior.name]
-  if(categoryEmpty(input))continue
+  if(categoryEmpty(input,field))continue
   if(used.has(prior.name)){invalid.push({name:field.name,label:field.label||field.name,reason:'旧属性对应多个新字段，需人工核对'});continue}
   used.add(prior.name)
   const checked=categoryValue(field,input)

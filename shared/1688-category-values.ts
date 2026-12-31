@@ -1,10 +1,13 @@
 type Json=Record<string,any>
 export const categoryFields=(schema:Json):Json[]=>Array.isArray(schema.data?.catProp?.fields?.dataSource)?schema.data.catProp.fields.dataSource:[]
-export const categoryEmpty=(v:unknown):boolean=>v==null||(typeof v==='string'&&!v.trim())||(Array.isArray(v)&&!v.length)||(typeof v==='object'&&!Array.isArray(v)&&(v as Json).value==null)
 const key=(v:unknown)=>String(v??'').trim().toLocaleLowerCase().replace(/[\s/／_-]+/g,'')
+export const isBrandAttribute=(field:Json):boolean=>['品牌','商品品牌','产品品牌','brand','pbrand'].includes(key(field.label||field.name))
+export const isEmptyBrandValue=(field:Json,value:unknown):boolean=>isBrandAttribute(field)&&value!=null&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===0
+export const categoryEmpty=(v:unknown,field?:Json):boolean=>v==null||(typeof v==='string'&&!v.trim())||(Array.isArray(v)&&!v.length)||(typeof v==='object'&&!Array.isArray(v)&&(v as Json).value==null&&!(field&&isEmptyBrandValue(field,v)))
 export const numericAttribute=(f:Json)=>['number','cbunumber'].includes(f.uiType)||['number','integer'].includes(f.type??f.fieldType)
 /** Validate against current rules and resolve choices by text when a platform value ID changed. */
 export function categoryValue(field:Json,input:unknown):{value?:unknown;error?:string}{
+ if(isEmptyBrandValue(field,input))return {value:input}
  if(categoryEmpty(input))return {}
  const options:Json[]=Array.isArray(field.dataSource)?field.dataSource.filter((o:Json)=>o&&o.disabled!==true&&o.visible!==false):[]
  const multiple=field.uiType==='checkbox',select=options.length>0||['select','checkbox','cbuselect'].includes(field.uiType)

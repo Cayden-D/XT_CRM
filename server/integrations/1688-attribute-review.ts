@@ -68,7 +68,7 @@ export async function scanAttributeReview(ctx:ReviewContext,listingId:string,sce
   const fields=categoryFields(live.schema).filter(f=>f.visible!==false&&!f.readonly),missing=fields.filter(f=>categoryEmpty(live.values.catProp[f.name]))
   const team=await teamOf(ctx.tenantId,ctx.actorId)
   const filled=await withTextModel(team.textModel,()=>fillRequiredAttributes(live.schema,live.values,facts,attributePictures(live.values)))
-  const proposals=filled.filled.filter(f=>missing.some(m=>m.name===f.name)).map(f=>({...f,required:missing.find(m=>m.name===f.name)?.required===true,before:null,after:filled.values.catProp[f.name]}))
+  const proposals=filled.filled.filter(f=>missing.some(m=>m.name===f.name)&&!categoryEmpty(filled.values.catProp[f.name])).map(f=>({...f,required:missing.find(m=>m.name===f.name)?.required===true,before:null,after:filled.values.catProp[f.name]}))
   let quality:Json|null=null,qualityMessage=''
   try{
    const q=await callProductApi(listing.connection_id,ctx.tenantId,ctx.actorId,'com.alibaba.cbu.offer.quality.advice.query',{productID:listing.offer_id},ctx.requestId) as Json

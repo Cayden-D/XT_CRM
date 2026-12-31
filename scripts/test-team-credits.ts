@@ -186,6 +186,11 @@ try {
   assert.equal((await publish()).statusCode,409)
   assert.equal(platformPublishes,2,'unknown submissions are not retried or charged again')
   assert.equal((await teams.teamOf(tenant,rep)).credits,5)
+  const resolveAbsent=()=>app.inject({method:'POST',url:`/api/integrations/1688/drafts/${draftId}/confirm-not-published`,headers:{authorization:`Bearer ${token(rep,['*'])}`},payload:{revision:1,confirmedNotPublished:true}})
+  const resolutions=await Promise.all([resolveAbsent(),resolveAbsent()])
+  assert.deepEqual(resolutions.map(r=>r.statusCode).sort(),[200,409])
+  assert.equal((await teams.teamOf(tenant,rep)).credits,25,'confirmed non-publication returns the original bill once')
+  assert.equal(platformPublishes,2)
 
   console.log(JSON.stringify({ teamOfSubAccount: 'ok', superAdminOnly: 'ok', modelsAndCredits: 'ok', teamTextModel: 'ok', gptImage2: 'ok', tenImagesTwentyCredits: 'ok', distinctImages: 'ok', finalSelection: 'ok', noChangedImagesFree: 'ok', concurrentIdempotency: 'ok', historicalRefund: 'ok', shortageBlocks: 'ok', refund: 'ok', publishRefusalRefund: 'ok', unknownPublishKeepsCharge: 'ok', ownCreditActivity: 'ok' }))
 } finally {

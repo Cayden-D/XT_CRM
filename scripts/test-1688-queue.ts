@@ -37,6 +37,10 @@ globalThis.fetch=async(input,init)=>{
       assert.equal(Number(form.beginAmount),Number(form.priceRange[0].pricerange_beginAmount),'gateway receives the source minimum order')
     }
     published++;if(uncertainPublish)throw new Error('fixture platform timeout');return response({result:{success:true,bizData:{dataJson:JSON.stringify({itemId:String(990000+published),offerStatus:'auditing'})}}})}
+  if(url.includes('alibaba.product.get')){
+    const offerId=new URLSearchParams(String(init?.body)).get('productID')
+    return response({productInfo:{productID:offerId,subject:offerId==='999998'?'另一件商品':'AI 棉质测试商品',status:'auditing'}})
+  }
   throw new Error('unexpected gateway endpoint')
 }
 try{
@@ -44,7 +48,7 @@ try{
   // Listing collected products costs team credits; this team has enough for the whole test.
   await db.query('INSERT INTO team_ai_settings(owner_user_id,tenant_id,credits) VALUES($1,$2,1000)', [actor.id, tenant])
   const token=app.jwt.sign({sub:actor.id,tenantId:tenant,email:actor.email,displayName:actor.display_name,roles:[],permissions:['*']})
-  const request=(method:'GET'|'PUT'|'POST',path:string,payload?:object)=>app.inject({method,url:`/api/integrations/1688${path}`,headers:{authorization:`Bearer ${token}`},...(payload?{payload}:{})})
+  const request=(method:'GET'|'PUT'|'POST'|'PATCH',path:string,payload?:object)=>app.inject({method,url:`/api/integrations/1688${path}`,headers:{authorization:`Bearer ${token}`},...(payload?{payload}:{})})
   disableQueue=async()=>{const setting=(await request('GET','/agent/queue')).json().data.settings.find((item:any)=>item.id===connection.id);assert.equal((await request('PUT',`/connections/${connection.id}/agent-queue-settings`,{enabled:false,revision:setting.revision,confirmed:true})).statusCode,200)}
   const connection=await saveConnection(tenant,actor.id,{aliId:`queue-${randomUUID()}`,access_token:'fixture',expires_in:36000})
   const other=await saveConnection(tenant,actor.id,{aliId:`queue-${randomUUID()}`,access_token:'fixture',expires_in:36000})
@@ -273,6 +277,48 @@ try{
   await runClaimedCollectionQueueJob(withdrawn.job.id,withdrawn.workerId)
   assert.equal((await db.query('SELECT status FROM integration_1688_collection_queue_jobs WHERE id=$1',[withdrawn.job.id])).rows[0].status,'blocked')
   assert.equal(published,beforeWithdrawal)
+  // A transport failure requires a human decision before editing, removal or another submit.
+  const draftFor = async (jobId:string) => (await db.query(`SELECT d.* FROM integration_1688_publish_drafts d
+    JOIN integration_1688_collection_queue_jobs j ON j.draft_id=d.id WHERE j.id=$1`,[jobId])).rows[0]
+  const removeSource = (sourceId:string) => app.inject({method:'DELETE',url:`/api/product-collections/${sourceId}`,headers:{authorization:`Bearer ${token}`}})
+  const restore=(id:string,revision:number,confirmedNotPublished=true)=>request('POST',`/drafts/${id}/confirm-not-published`,{revision,confirmedNotPublished})
+  const unknownDraft=await draftFor(uncertain.job.id)
+  assert.equal((await removeSource(uncertain.source.id)).statusCode,409)
+  assert.equal((await request('PATCH',`/drafts/${unknownDraft.id}`,{revision:unknownDraft.revision,formValues:unknownDraft.data_body.formValues})).statusCode,409)
+  const card=(await app.inject({method:'GET',url:`/api/product-collections?search=${uncertain.source.source_product_id}`,headers:{authorization:`Bearer ${token}`}})).json().data[0]
+  assert.deepEqual([card.publish_draft_id,card.publish_draft_status],[unknownDraft.id,'unknown'])
+  assert.equal((await restore(unknownDraft.id,unknownDraft.revision,false)).statusCode,400)
+  assert.equal((await restore(unknownDraft.id,unknownDraft.revision+1)).statusCode,409)
+  const beforeRecovery=published
+  const restored=await restore(unknownDraft.id,unknownDraft.revision)
+  assert.equal(restored.statusCode,200,restored.body)
+  assert.equal(published,beforeRecovery,'restoring the draft performs no gateway publish')
+  assert.equal((await restore(unknownDraft.id,unknownDraft.revision)).statusCode,409)
+  assert.equal((await db.query('SELECT status FROM integration_1688_agent_jobs WHERE draft_id=$1',[unknownDraft.id])).rows[0].status,'cancelled')
+  const edited=await request('PATCH',`/drafts/${unknownDraft.id}`,{revision:unknownDraft.revision+1,formValues:{...unknownDraft.data_body.formValues,title:'核对后修改的商品'}})
+  assert.equal(edited.statusCode,200,edited.body)
+  const submitted=await request('POST',`/drafts/${unknownDraft.id}/publish`,{revision:edited.json().data.revision,confirmed:true})
+  assert.equal(submitted.statusCode,200,submitted.body)
+  assert.equal((await draftFor(uncertain.job.id)).status,'published')
+  assert.equal((await db.query('SELECT title FROM integration_1688_listings WHERE product_id=$1',[unknownDraft.product_id])).rows[0].title,'核对后修改的商品')
+  assert.equal(published,beforeRecovery+1)
+
+  uncertainPublish=true
+  const removable=await fixture(7);await runClaimedCollectionQueueJob(removable.job.id,removable.workerId)
+  const removableDraft=await draftFor(removable.job.id)
+  assert.equal((await restore(removableDraft.id,removableDraft.revision)).statusCode,200)
+  assert.equal((await removeSource(removable.source.id)).statusCode,204)
+  assert.equal((await db.query('SELECT status FROM integration_1688_publish_drafts WHERE id=$1',[removableDraft.id])).rows[0].status,'draft')
+
+  const alreadyListed=await fixture(7);await runClaimedCollectionQueueJob(alreadyListed.job.id,alreadyListed.workerId)
+  const listedDraft=await draftFor(alreadyListed.job.id)
+  await db.query("UPDATE integration_1688_publish_drafts SET offer_id='999999' WHERE id=$1",[listedDraft.id])
+  assert.equal((await restore(listedDraft.id,listedDraft.revision)).json().error,'PUBLISH_OFFER_EXISTS')
+  const reconcile=await request('POST',`/drafts/${listedDraft.id}/reconcile`,{offerId:'999999'})
+  assert.equal(reconcile.statusCode,200,reconcile.body)
+  assert.equal((await draftFor(alreadyListed.job.id)).status,'published')
+  assert.equal((await db.query('SELECT status FROM integration_1688_agent_jobs WHERE draft_id=$1',[listedDraft.id])).rows[0].status,'published')
+  assert.equal((await db.query('SELECT status FROM integration_1688_collection_queue_jobs WHERE id=$1',[alreadyListed.job.id])).rows[0].status,'published')
   assert.equal(vision,0)
   console.log(JSON.stringify({queueDefaultOff:'ok',multipleTargets:'ok',selectedShop:'ok',adjustedQuotes:'ok',quantityOnlyQuotes:'ok',singlePrice:'ok',noInventedSkuOrStock:'ok',legacyQuantityRetry:'ok',missingAndAmbiguousPriceBlocked:'ok',saveOnly:'ok',transactionalEnqueue:'ok',categoryDefaults:'ok',categoryRecollect:'ok',newImageHosts:'ok',draftResumed:'ok',invalidImageUrlBlocked:'ok',missingStockBlocked:'ok',expiredLeaseNoRetry:'ok',safeScreeningRetry:'ok',disableCancelsQueued:'ok',stopBeforePublish:'ok',platformUnknownNoRetry:'ok',mockGatewayPublishCalls:published,livePlatformWrites:0,textCalls:text,visionCalls:vision}))
 }finally{globalThis.fetch=originalFetch;await db.query('DELETE FROM audit_logs WHERE tenant_id=$1',[tenant]);await db.query('DELETE FROM tenants WHERE id=$1',[tenant]);if(globalHome)await db.query('DELETE FROM tenants WHERE id=$1',[globalHome]);await app.close();await db.end()}

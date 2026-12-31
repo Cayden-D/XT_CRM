@@ -1,5 +1,6 @@
 import { titleLength, titleLimit, truncateTitle } from '../../shared/1688-title.js'
 import { isGviewProductImage } from '../../shared/1688-image-host.js'
+import { categoryEmpty, isBrandAttribute } from '../../shared/1688-category-values.js'
 import { Parser } from 'htmlparser2'
 import { z } from 'zod'
 import { generateQwenText } from '../llm/qwen.js'
@@ -89,9 +90,7 @@ export function applyAgentFields(schema:Json,values:Json,proposal:unknown,facts?
   const properties=schema.data?.catProp?.fields?.dataSource||[]
   for(const [name,value] of Object.entries(parsed.catProp)){
     const field=properties.find((p:Json)=>p.name===name)
-    if(!field||field.readonly||field.visible===false)continue
-    const existing=next.catProp[name]
-    if(existing!=null&&existing!==''&&(typeof existing!=='object'||existing.value!=null))continue
+    if(!field||field.readonly||field.visible===false||isBrandAttribute(field)||!categoryEmpty(next.catProp[name],field))continue
     const choices=field.dataSource
     if(!Array.isArray(choices)||!choices.length)continue
     const input=z.object({value:z.union([z.string(),z.number()]),text:z.string()}).strict().safeParse(value)
@@ -162,7 +161,7 @@ export async function prepareAgentFields(schema:Json,values:Json,product:Json,va
   const forbiddenNames=avoid.map(halfWidthTitle)
   const cleanTitle=(title:string)=>forbiddenNames.length ? withoutNames(halfWidthTitle(title),forbiddenNames) : halfWidthTitle(title).trim()
   const dimensions=saleDimensions(schema)
-  const enumProperties=(schema.data?.catProp?.fields?.dataSource||[]).filter((field:Json)=>Array.isArray(field.dataSource)&&field.dataSource.length&&!field.readonly&&field.visible!==false&&values.catProp?.[field.name]==null)
+  const enumProperties=(schema.data?.catProp?.fields?.dataSource||[]).filter((field:Json)=>Array.isArray(field.dataSource)&&field.dataSource.length&&!field.readonly&&field.visible!==false&&!isBrandAttribute(field)&&values.catProp?.[field.name]==null)
   const needsMapping=dimensions.length>0&&!values.skuTable?.length&&variants.length>0
   const exactMapping=Object.fromEntries(dimensions.filter(d=>variants.length&&variants.every(v=>typeof v.attributes?.[d.label]==='string'&&v.attributes[d.label].trim())).map(d=>[d.name,d.label]))
   const hasExactMapping=Object.keys(exactMapping).length>0&&dimensions.every(d=>!d.required||Boolean(exactMapping[d.name]))

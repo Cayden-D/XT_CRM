@@ -1,4 +1,5 @@
 import { stripDetailAppend } from '../shared/shop-detail-append'
+import { isEmptyBrandValue } from '../shared/1688-category-values'
 import { DetailAppendPreview } from './ShopDetailAppendTemplates'
 import ConsoleTokenAuthorization from './ConsoleTokenAuthorization'
 import DeleteListing from './1688DeleteListing'
@@ -16,7 +17,7 @@ import ConnectionDelete from './ConnectionDelete'
 import ConnectionRename from './ConnectionRename'
 import { AlertCircle, CheckCircle2, ChevronLeft, ChevronRight, ExternalLink, FilePlus2, ImagePlus, LoaderCircle, Package, Plus, RefreshCw, Save, Search, Send, ShieldCheck, Store, Trash2, X } from 'lucide-react'
 import { getProducts, type Product, type SessionUser } from './api'
-import { getAgentSettings, runPublishingAgent, createPublishDraft, deleteShopConnection, disableShopConnection, getShopConnectionUsage, findShopCategories, getPublishDraft, getPublishDrafts, getShopConnections, getShopListing, getShopOperations, reconcilePublishDraft, refreshShopListing, savePublishDraft, submitPublishDraft, testShopConnection, updateShopStock, uploadShopPhoto, type CategoryOption, type IntegrationOperation, type PlatformListing, type PublishDraft, type ShopConnection } from './1688Api'
+import { confirmDraftNotPublished, getAgentSettings, runPublishingAgent, createPublishDraft, deleteShopConnection, disableShopConnection, getShopConnectionUsage, findShopCategories, getPublishDraft, getPublishDrafts, getShopConnections, getShopListing, getShopOperations, reconcilePublishDraft, refreshShopListing, savePublishDraft, submitPublishDraft, testShopConnection, updateShopStock, uploadShopPhoto, type CategoryOption, type IntegrationOperation, type PlatformListing, type PublishDraft, type ShopConnection } from './1688Api'
 
 const imageUrl=(value:string)=>value.startsWith('img/')?`https://cbu01.alicdn.com/${value}`:value
 const time = (value:string|null) => value ? new Date(value).toLocaleString('zh-CN') : '—'
@@ -99,6 +100,7 @@ return <Modal title="新建发布草稿" close={close}><form onSubmit={async e=>
 
 export function DraftEditor({initial,targetName,canPublish,close,saved}:{initial:PublishDraft;targetName:string;canPublish:boolean;close:()=>void;saved:()=>void}) {
   const [draft,setDraft]=useState(initial),[values,setValues]=useState<Record<string,any>>(initial.data_body.formValues),[dirty,setDirty]=useState(false),[error,setError]=useState(''),[busy,setBusy]=useState(false),[confirm,setConfirm]=useState(false),[offerId,setOfferId]=useState(initial.offer_id||''),[albumId,setAlbumId]=useState('')
+  const [confirmAbsent,setConfirmAbsent]=useState(false)
   const reviewRef=useRef<HTMLDivElement>(null)
   // Category name instead of its ID (looked up once by the server); album ID as last used for this shop.
   const [categoryPath]=useState(initial.category_path??null)
@@ -114,14 +116,34 @@ export function DraftEditor({initial,targetName,canPublish,close,saved}:{initial
   const [invalidFields,setInvalidFields]=useState<Record<string,boolean>>({})
   const invalid=Object.values(invalidFields).some(Boolean)
   const onInvalid=(name:string,invalid:boolean)=>{setInvalidFields(current=>({...current,[name]:invalid}));setConfirm(false)}
-  const editable=canPublish&&['draft','failed'].includes(draft.status)
+  const needsReview=draft.status==='unknown'||draft.status==='submitting'||Boolean(draft.queue_result_pending)
+  const editable=canPublish&&!needsReview&&['draft','failed'].includes(draft.status)
   const change=(key:string,value:unknown)=>{setValues(current=>({...current,[key]:value}));setDirty(true);setConfirm(false)}
   async function save(){setBusy(true);setError('');try{const result=await savePublishDraft(draft.id,draft.revision,values);setDraft(result.data);setDirty(false);saved();if(result.missing.length)setError(`待补全：${result.missing.join('、')}`)}catch(cause){setError(message(cause))}finally{setBusy(false)}}
   const components=Object.entries(draft.platform_schema.data||{}).filter(([key,node])=>{const f=(node as any).fields;return f&&f.visible!==false&&f.label&&!['title','primaryPicture','description','saleProp','skuTable'].includes(key)&&!(node as any).type?.includes('layout')}) as [string,any][]
   const adopt=(result:{data:PublishDraft;missing:string[]})=>{setDraft(result.data);setValues(result.data.data_body.formValues);setDirty(false);setConfirm(false);setInvalidFields({});setError(result.missing.length?`待补全：${result.missing.join('、')}`:'');saved()}
+  async function resolveResult(absent:boolean){
+    setBusy(true);setError('')
+    try{
+      if(absent)await confirmDraftNotPublished(draft.id,draft.revision)
+      else await reconcilePublishDraft(draft.id,offerId)
+      adopt(await getPublishDraft(draft.id))
+      setConfirmAbsent(false)
+    }catch(cause){setError(message(cause))}finally{setBusy(false)}
+  }
   const images=(values.primaryPicture?.imageList||[]) as Array<{url:string}>
   return <Modal title="商品发布草稿" close={close} wide><div className="shop-editor-context"><Status value={draft.status}/><span>{targetName} · <span title={`类目 ID ${draft.cat_id}`}>{category}</span></span>{draft.offer_id&&<a href={`https://detail.1688.com/offer/${draft.offer_id}.html`} target="_blank" rel="noreferrer">商品 {draft.offer_id} <ExternalLink size={14}/></a>}</div><div className="shop-modal-body shop-editor-fields">
-    <AgentPanel draft={draft} disabled={!canPublish||busy||dirty||invalid} onBusy={setBusy} updated={async()=>{const result=await getPublishDraft(draft.id);adopt(result)}}/>
+    {needsReview?<section className="shop-reconcile" aria-label="核对上架结果">
+      <h3>核对上架结果</h3>
+      <p>请在「{targetName}」的 1688 商品管理中搜索下方草稿标题，同时查看待审核和已下架商品。</p>
+      <label>已找到的平台商品 ID<input aria-label="核对平台商品 ID" value={offerId} onChange={e=>setOfferId(e.target.value.trim())} inputMode="numeric" disabled={busy||!canPublish||Boolean(draft.offer_id)}/></label>
+      <div className="shop-inline">
+        <button className="shop-button" disabled={busy||!canPublish||!/^\d{1,20}$/.test(offerId)} onClick={()=>void resolveResult(false)}><CheckCircle2 size={16}/>核对关联</button>
+        {canPublish&&!draft.offer_id&&!confirmAbsent&&<button className="shop-button" disabled={busy} onClick={()=>setConfirmAbsent(true)}>确认未生成商品</button>}
+      </div>
+      {confirmAbsent&&<div className="shop-publish-review"><h4>确认 1688 店铺没有这条商品？</h4><p>恢复后可修改并重新提交，也可删除采集记录。若店铺中已有这条商品，请使用其商品 ID 核对关联，以免重复上架。</p><div className="shop-inline"><button className="shop-button" disabled={busy} onClick={()=>setConfirmAbsent(false)}>返回核对</button><button className="shop-button primary" disabled={busy} onClick={()=>void resolveResult(true)}>确认并恢复草稿</button></div></div>}
+      {error&&<p className="shop-local-error" role="alert">{error}</p>}
+    </section>:<AgentPanel draft={draft} disabled={!canPublish||busy||dirty||invalid} onBusy={setBusy} updated={async()=>{const result=await getPublishDraft(draft.id);adopt(result)}}/>}
     {editable&&<button className="shop-button" disabled={busy||dirty||invalid} onClick={async()=>{setBusy(true);setError('');try{adopt(await applyDraftTemplate(draft.id,draft.revision))}catch(cause){setError(message(cause))}finally{setBusy(false)}}}>应用公共模板（仅补空值）</button>}
     {editable&&<DraftProductData draftId={draft.id} revision={draft.revision} disabled={busy||dirty||invalid} setError={setError} applied={adopt}/>}
     <label>商品标题<input value={values.title||''} maxLength={draft.platform_schema.data?.title?.fields?.maxLength||128} disabled={!editable||busy} onChange={e=>change('title',e.target.value)}/></label>
@@ -130,8 +152,8 @@ export function DraftEditor({initial,targetName,canPublish,close,saved}:{initial
     {editable&&draft.detailAppendPreview&&<DetailAppendPreview shop={draft.detailAppendPreview}/>}
     {(draft.platform_schema.data?.saleProp||draft.platform_schema.data?.skuTable)&&<SkuEditor draft={draft} values={values} disabled={!editable||busy} unsaved={dirty||invalid} change={next=>{setValues(current=>({...current,...next}));setDirty(true);setConfirm(false)}} adopt={adopt} onBusy={setBusy}/>}
     {components.map(([key,node])=><SchemaField key={key} name={key} fields={node.fields} value={values[key]} disabled={!editable||busy||node.fields.readonly} onChange={value=>change(key,value)} onInvalid={onInvalid}/>)}
-    {(draft.status==='unknown'||draft.status==='submitting')&&<div className="shop-reconcile"><p>发布结果需要核对。请填写店铺中对应商品的 ID，系统将校验归属和标题。</p><input aria-label="核对平台商品 ID" value={offerId} onChange={e=>setOfferId(e.target.value)} inputMode="numeric"/><button className="shop-button" disabled={busy||!offerId||!canPublish} onClick={async()=>{setBusy(true);try{await reconcilePublishDraft(draft.id,offerId);setDraft((await getPublishDraft(draft.id)).data);saved()}catch(cause){setError(message(cause))}finally{setBusy(false)}}}><CheckCircle2 size={16}/>核对关联</button></div>}
-    {error&&<p className="shop-local-error" role="alert">{error}</p>}
+
+    {!needsReview&&error&&<p className="shop-local-error" role="alert">{error}</p>}
     {confirm&&<div className="shop-publish-review" ref={reviewRef} tabIndex={-1} role="region" aria-label="确认发布到 1688"><h3>确认发布到 1688</h3><p>目标店铺：{targetName}</p><p>{values.title}</p><p>{images.length} 张主图 · {Array.isArray(values.skuTable)?values.skuTable.length:0} 个 SKU · {category} · 草稿版本 {draft.revision}</p><button className="shop-button primary" disabled={busy||dirty||invalid} onClick={async()=>{setBusy(true);setError('');try{await submitPublishDraft(draft.id,draft.revision);setDraft((await getPublishDraft(draft.id)).data);setConfirm(false);saved()}catch(cause){setError(message(cause));try{setDraft((await getPublishDraft(draft.id)).data);saved()}catch{}}finally{setBusy(false)}}}><Send size={16}/>确认提交</button></div>}
     </div><footer><button className="shop-button" onClick={close}>关闭</button>{editable&&<><button className="shop-button" disabled={!dirty||busy||invalid} onClick={()=>void save()}><Save size={16}/>保存草稿</button><button className="shop-button primary" disabled={dirty||busy||invalid} onClick={()=>{setConfirm(true);reviewRef.current?.scrollIntoView({block:'start',behavior:'instant'});reviewRef.current?.focus({preventScroll:true})}}><Send size={16}/>发布预览</button></>}</footer></Modal>
 }
@@ -145,7 +167,10 @@ function SchemaField({name,fields,value,disabled,onChange,onInvalid}:{name:strin
   if(options.length&&options.every((option:any)=>typeof option==='object'&&option!==null&&'value'in option&&'text'in option)&&fields.uiType!=='cbu_specs')return <label>{label}<select disabled={disabled} value={value?.value==null?'':String(value.value)} onChange={e=>onChange(e.target.value?options.find((option:any)=>String(option.value)===e.target.value)??(String(value?.value)===e.target.value?value:null):null)}><option value="">请选择</option>{value?.value!=null&&!options.some((option:any)=>String(option.value)===String(value.value))&&<option value={String(value.value)}>{value.text}（{value.custom?'自定义':'采集值'}）</option>}{options.map((option:any)=><option key={String(option.value)} value={String(option.value)}>{option.text}</option>)}</select></label>
   if(name==='officialLogistics'&&value?.showLogisticsCategory!=='sku')return <LogisticsEditor fields={fields} value={value} disabled={disabled} onChange={onChange}/>
   if(name==='cbuUnit')return <label>{label}<input disabled={disabled} value={value?.unit||''} onChange={e=>onChange({...value,unit:e.target.value})}/></label>
-  if(fields.uiType==='cbunumber'||fields.uiType==='cbuinput'||fields.uiType==='input')return <label>{label}<input disabled={disabled} type={fields.uiType==='cbunumber'?'number':'text'} min={fields.uiType==='cbunumber'?0:undefined} step={fields.precision?10**-fields.precision:1} value={value??''} onChange={e=>onChange(fields.uiType==='cbunumber'?(e.target.value===''?null:Number(e.target.value)):e.target.value)}/></label>
+  if(fields.uiType==='cbunumber'||fields.uiType==='cbuinput'||fields.uiType==='input'){
+    const noBrand=isEmptyBrandValue(fields,value)
+    return <label>{label}<input disabled={disabled} type={fields.uiType==='cbunumber'?'number':'text'} min={fields.uiType==='cbunumber'?0:undefined} step={fields.precision?10**-fields.precision:1} placeholder={noBrand?'无品牌':undefined} value={noBrand?'':value??''} onChange={e=>onChange(fields.uiType==='cbunumber'?(e.target.value===''?null:Number(e.target.value)):e.target.value)}/></label>
+  }
   if(Array.isArray(fields.column))return <div className="shop-schema-table"><span className="shop-field-label">{label}</span><div className="shop-table-scroll"><table className="shop-table"><thead><tr>{fields.column.filter((col:any)=>col.visible!==false).map((col:any)=><th key={col.name}>{col.label}</th>)}<th/></tr></thead><tbody>{(Array.isArray(value)?value:[]).map((row:any,index:number)=><tr key={index}>{fields.column.filter((col:any)=>col.visible!==false).map((col:any)=><td key={col.name}>{col.readonly||typeof row[col.name]==='object'?<span>{Array.isArray(row[col.name])?row[col.name].map((part:any)=>part.text||part.value).join(' / '):String(row[col.name]??'—')}</span>:<input aria-label={`${col.label} ${index+1}`} disabled={disabled} type={col.uiType==='cbunumber'?'number':'text'} step={col.precision?10**-col.precision:1} value={row[col.name]??''} onChange={e=>onChange(value.map((v:any,i:number)=>i===index?{...v,[col.name]:col.uiType==='cbunumber'?(e.target.value===''?null:Number(e.target.value)):e.target.value}:v))}/>}</td>)}<td><button className="shop-icon" title="移除报价行" disabled={disabled} onClick={()=>onChange(value.filter((_:any,i:number)=>i!==index))}><Trash2 size={15}/></button></td></tr>)}</tbody></table></div>{!disabled&&<button className="shop-button" onClick={()=>onChange([...(Array.isArray(value)?value:[]),{}])}><Plus size={15}/>添加报价行</button>}</div>
   return <JsonField name={name} onInvalid={onInvalid} label={label} value={value} disabled={disabled} onChange={onChange}/>
 }

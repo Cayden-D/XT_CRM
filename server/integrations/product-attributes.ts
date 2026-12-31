@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg'
 import { db } from '../db.js'
 import { logisticsOfferInfo, parseSizeMm, parseWeightGrams, specificationsOf, type Measurement, type ProductAttribute } from '../../shared/product-attributes.js'
 import { validateLogistics } from '../../shared/1688-logistics.js'
+import { categoryEmpty, categoryFields } from '../../shared/1688-category-values.js'
 import { attributeCategoryDefaults } from './1688-collected-attributes.js'
 import { collectedPackageRows, packageMeasurement } from '../../shared/collected-package.js'
 
@@ -87,7 +88,6 @@ export async function attributeSuggestions(tenantId: string, productId: string) 
 /** Confirmed product facts as label → text, for filling category attributes. */
 const confirmedFacts = (data: Awaited<ReturnType<typeof loadProductData>>) => specificationsOf(data.attributes.filter(a => a.confirmed_at), data.measurement)
 const usable = (fields: Json | undefined) => fields && fields.visible !== false && fields.readonly !== true
-const emptyProperty = (value: unknown) => value == null || value === '' || (typeof value === 'object' && (value as Json).value == null && !Array.isArray(value))
 const measured = (value: Json | undefined) => value != null && (Object.values(value.offerInfo ?? {}).some(v => v != null && v !== '' && v !== 0) || (Array.isArray(value.skuInfo) && value.skuInfo.length > 0))
 
 /** New drafts and Agent runs: only empty fields are filled, so nothing a person entered is touched. */
@@ -95,7 +95,10 @@ export function fillFromProductData(schema: Json, values: Json, data: Awaited<Re
   const next: Json = { ...values }
   const defaults = attributeCategoryDefaults(schema, confirmedFacts(data))
   const catProp = { ...(values.catProp ?? {}) }
-  for (const [name, value] of Object.entries(defaults)) if (emptyProperty(catProp[name])) catProp[name] = value
+  for (const field of categoryFields(schema)) {
+    const name = field.name
+    if (defaults[name] !== undefined && categoryEmpty(catProp[name], field)) catProp[name] = defaults[name]
+  }
   if (Object.keys(catProp).length) next.catProp = catProp
   const offerInfo = logisticsOfferInfo(data.measurement), fields = schema.data?.officialLogistics?.fields
   if (offerInfo && usable(fields) && !measured(values.officialLogistics)) {

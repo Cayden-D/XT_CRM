@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 // AI filling of required attributes and repair after a platform rejection. Every model and platform call is mocked.
 process.env.DASHSCOPE_API_KEY = 'attribute-fixture-key'
 process.env.DASHSCOPE_BASE_URL = 'https://attribute-fixture.invalid/compatible-mode/v1'
-const [{ buildApp }, { db }, { saveConnection, IntegrationError }, { runClaimedCollectionQueueJob }, { fillRequiredAttributes, estimateMissingRequiredAttributes, isAttributeRejection, attributeFacts }] = await Promise.all([import('../server/app.js'), import('../server/db.js'), import('../server/integrations/1688.js'), import('../server/integrations/1688-collection-queue.js'), import('../server/integrations/1688-attribute-fill.js')])
+const [{ buildApp }, { db }, { saveConnection, IntegrationError }, { runClaimedCollectionQueueJob }, { fillRequiredAttributes, estimateMissingRequiredAttributes, isAttributeRejection, attributeFacts }, { validatePublishBody }] = await Promise.all([import('../server/app.js'), import('../server/db.js'), import('../server/integrations/1688.js'), import('../server/integrations/1688-collection-queue.js'), import('../server/integrations/1688-attribute-fill.js'), import('../server/routes/1688.js')])
 
 type Answer = { name: string; values: Array<string | number>; evidence: string; confidence: number; reason: string }
 const good: Answer[] = [
@@ -15,7 +15,7 @@ const good: Answer[] = [
   { name: 'p-keep', values: ['红色'], evidence: 'image', confidence: 0.9, reason: '图片可见颜色' },
 ]
 const schema = (extra: object[] = []) => ({ global: { systemParam: { catId: 101 } }, data: { title: { fields: { required: true, maxLength: 60 } }, primaryPicture: { fields: { required: true } }, catProp: { fields: { dataSource: [
-  { name: 'p-brand', label: '品牌', required: true, uiType: 'input', customizable: true },
+  { name: 'p-brand', label: '品牌', required: true, uiType: 'cbuselect', dataSource: [] },
   { name: 'p-scent', label: '香型', required: true, uiType: 'select', dataSource: [{ value: 1, text: '森林' }, { value: 2, text: '海洋' }, { value: 3, text: '其它' }] },
   { name: 'p-place', label: '摆放方式', required: true, uiType: 'select', customizable: true, dataSource: [{ value: 11, text: '挂式香水' }, { value: 12, text: '风口香水' }] },
   { name: 'p-func', label: '功能', required: true, uiType: 'checkbox', dataSource: [{ value: 21, text: '芳香' }, { value: 22, text: '除异味' }] },
@@ -65,12 +65,27 @@ try {
   // Each kind of field gets the treatment meant for it.
   const first = await fields()
   assert.deepEqual(fillerFields.at(-1), ['香型', '摆放方式', '功能', '额定电压', '颜色分类'], 'optional fields are inspected too; brands and declarations remain rule-based')
-  assert.equal(first.values.catProp['p-brand'], '无品牌')
+  assert.deepEqual(first.values.catProp['p-brand'], {})
+  assert.equal(first.filled.find(item=>item.name==='p-brand')?.value, '{}')
   assert.deepEqual(first.values.catProp['p-patent'], { value: 32, text: '否' })
   assert.deepEqual(first.values.catProp['p-scent'], { value: 2, text: '海洋' })
   assert.deepEqual(first.values.catProp['p-func'], [{ value: 21, text: '芳香' }, { value: 22, text: '除异味' }], 'an option the platform does not list is dropped')
   assert.equal(first.values.catProp['p-volt'], '12')
   assert.equal(first.refused.length, 0)
+  const brandRules = (field: object) => ({ data: { catProp: { fields: { dataSource: [field] } } } })
+  const brand = schema().data.catProp.fields.dataSource[0]
+  const platformBrand = { ...brand, uiType: 'cbuBrandSelect' }
+  const draftBody = (fields: object) => ({ formValues: { catProp: fields, title: '测试商品', primaryPicture: { imageList: [{ url: 'img/test.jpg' }] } } })
+  assert.deepEqual(validatePublishBody(brandRules(platformBrand), draftBody({ 'p-brand': {} })), [])
+  assert.deepEqual(validatePublishBody(brandRules(platformBrand), draftBody({ 'p-brand': null })), ['品牌'])
+  assert.deepEqual(validatePublishBody(brandRules(platformBrand), draftBody({ 'p-brand': { value: null } })), ['品牌'])
+  assert.deepEqual(validatePublishBody(brandRules({ ...brand, label: '有可授权的自有品牌' }), draftBody({ 'p-brand': {} })), ['有可授权的自有品牌'])
+  const listedBrand = { ...brand, dataSource: [{ value: 100, text: '本店品牌' }] }
+  const storeFacts = { ...facts, ownBrand: '本店品牌' }
+  const withBrand = await fillRequiredAttributes(brandRules(listedBrand), {}, storeFacts, [])
+  assert.deepEqual(withBrand.values.catProp['p-brand'], { value: 100, text: '本店品牌' })
+  const explicitEmptyBrand = await fillRequiredAttributes(brandRules(listedBrand), { catProp: { 'p-brand': {} } }, storeFacts, [])
+  assert.deepEqual(explicitEmptyBrand.values.catProp['p-brand'], {})
 
   answers = [{ ...good[3], values: ['24V'] }]
   assert.equal((await fields()).values.catProp['p-volt'], undefined, 'a number the listing never states is refused')
@@ -167,6 +182,7 @@ try {
   assert.equal(publishCalls, 1)
   assert.match(clean.message, /AI 代填 7 项/)
   assert.equal(clean.report.ai.filled.length, 7)
+  assert.deepEqual(published.formValues.catProp['p-brand'], {}, 'the publish API receives the empty brand object')
   assert.deepEqual(published.formValues.catProp['p-func'], [{ value: 21, text: '芳香' }, { value: 22, text: '除异味' }])
   assert.equal((await db.query('SELECT data_body FROM integration_1688_publish_drafts WHERE status=$1 ORDER BY updated_at DESC LIMIT 1', ['published'])).rows[0].data_body.formValues.skuTable[0].sku_price, 15, 'prices are not the AI’s to touch')
   assert.equal(published.formValues.skuTable[0].sku_price, 15)
@@ -174,10 +190,12 @@ try {
   // An existing draft gets current rules before AI runs: new optional fields and changed value IDs are handled.
   const staleDraft=await draft(),newSchema=schema([{name:'p-new',label:'使用场景',required:false,uiType:'select',dataSource:[{value:90,text:'室内'}]}])
   ;(newSchema.data.catProp.fields.dataSource.find((f:any)=>f.name==='p-scent') as any).dataSource=[{value:20,text:'海洋'},{value:30,text:'其它'}]
-  await db.query("UPDATE integration_1688_publish_drafts SET data_body=jsonb_set(data_body,'{formValues,catProp}',$2::jsonb) WHERE id=$1",[staleDraft.id,JSON.stringify({'p-scent':{value:2,text:'海洋'}})])
+  await db.query("UPDATE integration_1688_publish_drafts SET data_body=jsonb_set(data_body,'{formValues,catProp}',$2::jsonb) WHERE id=$1",[staleDraft.id,JSON.stringify({'p-scent':{value:2,text:'海洋'},'p-brand':{}})])
   currentSchema=newSchema;answers=[...good,{name:'p-new',values:['室内'],evidence:'inferred',confidence:0.9,reason:'商品适用于室内'}]
   const refreshed=await run(staleDraft);assert.equal(refreshed.status,'published',refreshed.message)
   assert.deepEqual(published.formValues.catProp['p-scent'],{value:20,text:'海洋'});assert.deepEqual(published.formValues.catProp['p-new'],{value:90,text:'室内'})
+  assert.deepEqual(published.formValues.catProp['p-brand'], {})
+  assert.ok(!refreshed.report.ai.filled.some((item: { name: string })=>item.name==='p-brand'), 'rule refresh keeps the explicit empty brand')
   assert.ok(refreshed.report.rules.added.includes('使用场景'));assert.ok(refreshed.report.rules.remapped.includes('香型'))
   assert.equal((await db.query('SELECT platform_schema FROM integration_1688_publish_drafts WHERE id=$1',[staleDraft.id])).rows[0].platform_schema.data.catProp.fields.dataSource.find((f:any)=>f.name==='p-scent').dataSource[0].value,20)
   currentSchema=schema();answers=good
@@ -279,7 +297,7 @@ try {
 
   // A job blocked after its draft exists can run again, and resumes from the draft.
   currentSchema = schema()
-  await db.query('UPDATE integration_1688_publish_drafts SET platform_schema=$2 WHERE id=$1', [licensed.id, JSON.stringify(currentSchema)])
+  await db.query("UPDATE integration_1688_publish_drafts SET platform_schema=$2,data_body=jsonb_set(data_body,'{formValues,catProp}',$3::jsonb) WHERE id=$1", [licensed.id, JSON.stringify(currentSchema), JSON.stringify({ 'p-brand': '无品牌' })])
   assert.equal((await request('PUT', `/connections/${connection.id}/agent-queue-settings`, { enabled: true, revision: 0, confirmed: true })).statusCode, 200)
   const queued = async (draftId: string, productId: string) => {
     const source = (await db.query("INSERT INTO collected_products(tenant_id,source,source_product_id,source_url,title,main_image_url,gallery_images,detail_images,currency,attributes,source_category_id,product_id,collected_by)VALUES($1,'1688',$2,$3,'车载香薰','https://cbu01.alicdn.com/img/fixture.png','[]','[]','CNY','{}','101',$4,$5)RETURNING id,updated_at", [tenant, randomUUID(), `https://detail.1688.com/offer/${randomUUID()}.html`, productId, actor])).rows[0]
@@ -293,6 +311,7 @@ try {
   assert.equal(await runClaimedCollectionQueueJob(jobId, workerId), true)
   const finished = (await request('GET', '/agent/queue')).json().data.jobs.find((j: any) => j.id === jobId)
   assert.equal(finished.status, 'published', finished.message); assert.equal(publishCalls, 1)
+  assert.deepEqual(published.formValues.catProp['p-brand'], {}, 'a previously blocked job retries with an empty brand')
   assert.equal(finished.ai_fill.filled.length, 7, 'the queue shows required and optional attributes AI wrote')
 
   // Running AI directly from a previously blocked draft must synchronize its queue too.

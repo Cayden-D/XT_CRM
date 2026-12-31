@@ -26,6 +26,7 @@ import { createDraftFromProduct, MIN_WHOLESALE, wholesaleRanges } from '../integ
 import { loadReviewedVariants } from '../integrations/1688-collected-skus.js'
 import { chargeListing, refundListing } from '../integrations/teams.js'
 import { applyDraftChanges, draftProductChanges, loadProductData } from '../integrations/product-attributes.js'
+import { resolvePublishResult } from '../integrations/1688-publish-recovery.js'
 
 const idSchema = z.object({ id: z.string().uuid() })
 const digitId = z.string().regex(/^\d{1,20}$/)
@@ -59,8 +60,12 @@ export function validatePublishBody(schema: Json, body: Json): string[] {
       for (const prop of fields.dataSource) {
         const selected = value?.[prop.name]
         if(prop.readonly||prop.visible===false)continue
-        if(!categoryEmpty(selected)&&(prop.uiType||prop.type||prop.fieldType||prop.dataSource?.length)){const checked=categoryValue(prop,selected);if(checked.error)missing.push(`${prop.label||prop.name}：${checked.error}`)}
-        if (prop.required && prop.visible !== false && (selected == null || selected === '' || (Array.isArray(selected) && !selected.length) || (typeof selected === 'object' && !Array.isArray(selected) && selected.value == null))) missing.push(prop.label || prop.name)
+        if(categoryEmpty(selected,prop)){
+          if(prop.required)missing.push(prop.label||prop.name)
+        }else if(prop.uiType||prop.type||prop.fieldType||prop.dataSource?.length){
+          const checked=categoryValue(prop,selected)
+          if(checked.error)missing.push(`${prop.label||prop.name}：${checked.error}`)
+        }
       }
     }
     if (Array.isArray(fields.column) && Array.isArray(value)) {
@@ -158,13 +163,16 @@ export async function publishDraft(request: Pick<FastifyRequest,'params'|'body'|
       }
       const binding=(await claim.query('SELECT id FROM integration_1688_listings WHERE connection_id=$1 AND product_id=$2 AND tenant_id=$3',[row.connection_id,row.product_id,request.authUser.tenantId])).rows[0]
       if(binding)throw new IntegrationError('PRODUCT_ALREADY_BOUND','该产品已关联平台商品，不能再新建发布。',409)
-      const claimed = await claim.query("UPDATE integration_1688_publish_drafts SET status='submitting',data_body=$4::jsonb,updated_at=now() WHERE id=$1 AND tenant_id=$2 AND revision=$3 AND status IN ('draft','failed') RETURNING id", [id, request.authUser.tenantId, revision,JSON.stringify(row.data_body)])
+      const claimed = await claim.query(`UPDATE integration_1688_publish_drafts d SET status='submitting',data_body=$4::jsonb,updated_at=now()
+        WHERE id=$1 AND tenant_id=$2 AND revision=$3 AND status IN ('draft','failed') AND NOT EXISTS (
+          SELECT 1 FROM integration_1688_collection_queue_jobs j WHERE j.draft_id=d.id AND j.tenant_id=d.tenant_id AND j.status='unknown') RETURNING id`,
+      [id, request.authUser.tenantId, revision,JSON.stringify(row.data_body)])
       if (!claimed.rows.length) throw new IntegrationError('DRAFT_CONFLICT', '草稿已变更或正在提交，不能重复发布。', 409)
       // Charge only modified pictures actually used in this draft; a shortage rolls the claim back.
       chargedTeam = await chargeListing(claim, request.authUser.tenantId, request.authUser.sub, row.product_id, id)
       await claim.query('COMMIT')
     }catch(error){await claim.query('ROLLBACK');throw error}finally{claim.release()}
-    let platformResponded = false
+    let platformResponded = false, knownOfferId: string | null = null
     try {
       // As the platform's own example has it: sale values and SKU rows in its shape, and the minimum order equal to the first quantity tier.
       const formValues: Json = platformSaleValues(row.data_body.formValues || {})
@@ -181,14 +189,23 @@ export async function publishDraft(request: Pick<FastifyRequest,'params'|'body'|
       const value = typeof data.dataJson === 'string' ? parsePlatformJson(data.dataJson) : data.dataJson as Json
       const offerId = value?.itemId && String(value.itemId)
       if (!offerId || !/^\d+$/.test(offerId)) throw new IntegrationError('PUBLISH_UNKNOWN', '平台接受了请求但未返回商品 ID，请在店铺核对结果。')
-      await db.query("UPDATE integration_1688_publish_drafts SET status='published',offer_id=$2,last_error_code=NULL,updated_at=now() WHERE id=$1", [id, offerId])
-      await saveListing(request.authUser.tenantId, row.connection_id, { productID: offerId, subject: row.data_body.formValues.title, status: value.offerStatus || 'submitted', image: { images: row.data_body.formValues.primaryPicture.imageList.map((image: Json) => image.url) } }, row.product_id)
-      await audit(request.authUser.tenantId, request.authUser.sub, row.connection_id, '1688.publish', request.id)
+      knownOfferId = offerId
+      const saved = await db.connect()
+      try {
+        await saved.query('BEGIN')
+        await saved.query('SELECT id FROM integration_1688_connections WHERE id=$1 AND tenant_id=$2 FOR UPDATE', [row.connection_id,request.authUser.tenantId])
+        await saved.query('SELECT id FROM collected_products WHERE tenant_id=$1 AND product_id=$2 ORDER BY id FOR UPDATE', [request.authUser.tenantId,row.product_id])
+        const updated = await saved.query("UPDATE integration_1688_publish_drafts SET status='published',offer_id=$2,last_error_code=NULL,updated_at=now() WHERE id=$1 AND status='submitting' AND revision=$3 RETURNING id", [id,offerId,revision])
+        if (!updated.rows.length) throw new IntegrationError('DRAFT_CONFLICT', '发布结果已变化，请核对平台商品。', 409)
+        await saveListing(request.authUser.tenantId, row.connection_id, { productID: offerId, subject: row.data_body.formValues.title, status: value.offerStatus || 'submitted', image: { images: row.data_body.formValues.primaryPicture.imageList.map((image: Json) => image.url) } }, row.product_id, saved)
+        await saved.query("INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,request_id)VALUES($1,$2,'1688.publish','1688_connection',$3,$4)", [request.authUser.tenantId,request.authUser.sub,row.connection_id,request.id])
+        await saved.query('COMMIT')
+      } catch (error) { await saved.query('ROLLBACK'); throw error } finally { saved.release() }
       const { warning, skuCheck } = await checkPublishedSkus(row, request, offerId, Array.isArray(formValues.skuTable) ? formValues.skuTable.length : 0)
       return { data: { offerId, status: 'published', ...(warning ? { warning } : {}), ...(skuCheck ? { skuCheck } : {}) } }
     } catch (error) {
       const unknown = platformResponded || !(error instanceof IntegrationError) || ['NETWORK_ERROR','INVALID_RESPONSE','PUBLISH_UNKNOWN','INVALID_SCHEMA','EMPTY_SCHEMA'].includes(error.code)
-      await db.query('UPDATE integration_1688_publish_drafts SET status=$2,last_error_code=$3,updated_at=now() WHERE id=$1', [id, unknown ? 'unknown' : 'failed', error instanceof IntegrationError ? error.code : 'INTERNAL_ERROR'])
+      await db.query("UPDATE integration_1688_publish_drafts SET status=$2,last_error_code=$3,offer_id=coalesce($5,offer_id),updated_at=now() WHERE id=$1 AND status='submitting' AND revision=$4", [id, unknown ? 'unknown' : 'failed', error instanceof IntegrationError ? error.code : 'INTERNAL_ERROR', revision, knownOfferId])
       // Refused for certain: nothing was listed, so the credits go back. An unknown outcome keeps them (it may be listed).
       if (chargedTeam && !unknown) await refundListing(request.authUser.tenantId, chargedTeam, request.authUser.sub, id).catch(() => {})
       throw error
@@ -403,7 +420,10 @@ export async function integration1688Routes(app: FastifyInstance) {
   })
   app.get('/drafts/:id', { preHandler: requirePermission('integration:read') }, async request => {
     const { id } = idSchema.parse(request.params)
-    const row = (await db.query('SELECT * FROM integration_1688_publish_drafts WHERE id=$1 AND tenant_id=$2', [id, request.authUser.tenantId])).rows[0]
+    const row = (await db.query(`SELECT d.*,c.display_name,EXISTS(SELECT 1 FROM integration_1688_collection_queue_jobs j
+      WHERE j.tenant_id=d.tenant_id AND j.draft_id=d.id AND j.status='unknown') AS queue_result_pending
+      FROM integration_1688_publish_drafts d JOIN integration_1688_connections c ON c.id=d.connection_id AND c.tenant_id=d.tenant_id
+      WHERE d.id=$1 AND d.tenant_id=$2`, [id, request.authUser.tenantId])).rows[0]
     if (!row) throw new IntegrationError('NOT_FOUND', '发布草稿不存在。', 404)
     const category_path = await categoryPath(row.connection_id, request.authUser.tenantId, request.authUser.sub, row.cat_id, request.id)
     return { data: { ...row, category_path,detailAppendPreview:['draft','failed'].includes(row.status)?await detailAppendShop(request.authUser.tenantId,row.connection_id):null }, missing: validatePublishBody(row.platform_schema, row.data_body) }
@@ -411,7 +431,10 @@ export async function integration1688Routes(app: FastifyInstance) {
   app.patch('/drafts/:id', { preHandler: requirePermission('integration:publish'), bodyLimit: 2_000_000 }, async request => {
     const { id } = idSchema.parse(request.params)
     const input = z.object({ revision: z.number().int().positive(), formValues: z.record(z.string(), z.unknown()) }).parse(request.body)
-    const row = (await db.query(`UPDATE integration_1688_publish_drafts SET data_body=jsonb_set(data_body,'{formValues}',$4::jsonb),revision=revision+1,status='draft',last_error_code=NULL,updated_at=now() WHERE id=$1 AND tenant_id=$2 AND revision=$3 AND status IN ('draft','failed') RETURNING *`, [id, request.authUser.tenantId, input.revision, JSON.stringify(input.formValues)])).rows[0]
+    const row = (await db.query(`UPDATE integration_1688_publish_drafts d SET data_body=jsonb_set(data_body,'{formValues}',$4::jsonb),revision=revision+1,status='draft',last_error_code=NULL,updated_at=now()
+      WHERE id=$1 AND tenant_id=$2 AND revision=$3 AND status IN ('draft','failed') AND NOT EXISTS (
+        SELECT 1 FROM integration_1688_collection_queue_jobs j WHERE j.draft_id=d.id AND j.tenant_id=d.tenant_id AND j.status='unknown') RETURNING d.*`,
+    [id, request.authUser.tenantId, input.revision, JSON.stringify(input.formValues)])).rows[0]
     if (!row) throw new IntegrationError('DRAFT_CONFLICT', '草稿已被修改或不可编辑，请重新加载。', 409)
     return { data: row, missing: validatePublishBody(row.platform_schema, row.data_body) }
   })
@@ -486,13 +509,11 @@ export async function integration1688Routes(app: FastifyInstance) {
   app.post('/drafts/:id/reconcile', { preHandler: requirePermission('integration:publish') }, async request => {
     const { id } = idSchema.parse(request.params)
     const { offerId } = z.object({ offerId: digitId }).parse(request.body)
-    const row = (await db.query("SELECT * FROM integration_1688_publish_drafts WHERE id=$1 AND tenant_id=$2 AND (status='unknown' OR (status='submitting' AND updated_at<now()-interval '2 minutes'))", [id, request.authUser.tenantId])).rows[0]
-    if (!row) throw new IntegrationError('DRAFT_CONFLICT', '该草稿没有需要核对的未知发布结果。', 409)
-    const result = await callProductApi(row.connection_id, request.authUser.tenantId, request.authUser.sub, 'alibaba.product.get', { productID: offerId, webSite: '1688' }, request.id)
-    const info = result.productInfo as Json
-    if (!info || String(info.productID) !== offerId || info.subject !== row.data_body.formValues.title) throw new IntegrationError('PRODUCT_MISMATCH', '该平台商品与草稿标题不一致，不能关联。', 409)
-    await saveListing(request.authUser.tenantId, row.connection_id, info, row.product_id)
-    await db.query("UPDATE integration_1688_publish_drafts SET status='published',offer_id=$2,last_error_code=NULL,updated_at=now() WHERE id=$1", [id, offerId])
-    return { data: { offerId, status: 'published' } }
+    return { data: await resolvePublishResult({ tenantId:request.authUser.tenantId,actorId:request.authUser.sub,requestId:request.id },id,{ offerId }) }
+  })
+  app.post('/drafts/:id/confirm-not-published', { preHandler: requirePermission('integration:publish') }, async request => {
+    const { id } = idSchema.parse(request.params)
+    const { revision } = z.object({ revision:z.number().int().positive(),confirmedNotPublished:z.literal(true) }).strict().parse(request.body)
+    return { data: await resolvePublishResult({ tenantId:request.authUser.tenantId,actorId:request.authUser.sub,requestId:request.id },id,{ revision }) }
   })
 }
