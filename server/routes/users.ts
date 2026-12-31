@@ -6,7 +6,7 @@ import { forgetAccount, hasPermission, requireAuth } from '../auth.js'
 import { IntegrationError } from '../integrations/1688.js'
 import { CREDITS_PER_IMAGE, IMAGE_MODEL_CHOICES, listTeams, teamCreditActivity, teamOf, TEXT_MODEL_CHOICES, updateTeam } from '../integrations/teams.js'
 import { IMAGE_MODEL_NAMES } from '../llm/apimart-image.js'
-import { buyCreditPackage, creditTopUp, redeemCreditBalance } from '../integrations/opcpay-credits.js'
+import { buyCreditPackage, creditPurchaseStatus, creditTopUp } from '../integrations/opcpay-credits.js'
 
 /**
  * 账户管理 (super administrator only, permission user:manage): open accounts, change roles, disable/enable and reset
@@ -93,8 +93,9 @@ export async function userRoutes(app: FastifyInstance) {
     return { data: await updateTeam(tenant(request), id, request.authUser.sub, input) }
   })
   // The signed-in account's team balance and price per modified picture.
-  app.get('/team', { preHandler: requireAuth }, async request => {
+  app.get('/team', { preHandler: requireAuth }, async (request, reply) => {
     const team = await teamOf(tenant(request), request.authUser.sub)
+    reply.header('Cache-Control', 'no-store')
     return { data: { name: team.ownerName, unlimited: team.unlimited, credits: team.credits, perImage: CREDITS_PER_IMAGE } }
   })
   const viewCredits = async (request: FastifyRequest, reply: import('fastify').FastifyReply) => {
@@ -132,9 +133,9 @@ export async function userRoutes(app: FastifyInstance) {
     }).strict().parse(request.body)
     return { data: await buyCreditPackage(await payableScope(request), actionId, sku) }
   })
-  app.post('/team/credits/top-up/redeem', { preHandler: viewCredits }, async request => {
-    const { actionId } = z.object({ actionId: z.string().uuid() }).strict().parse(request.body)
-    return { data: await redeemCreditBalance(await payableScope(request), actionId) }
+  app.get('/team/credits/top-up/purchase/:id', { preHandler: viewCredits }, async request => {
+    const { id } = idParams.parse(request.params)
+    return { data: await creditPurchaseStatus(await rechargeScope(request), id) }
   })
 
   app.get('/assignable', { preHandler: requireAuth }, async request => {

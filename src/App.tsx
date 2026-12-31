@@ -1,6 +1,6 @@
 import AlbumManagerPage from './AlbumManagerPage'
 import { useEffect, useState } from 'react'
-import { LogOut, Menu, Sparkles } from 'lucide-react'
+import { Coins, LogOut, Menu, Sparkles } from 'lucide-react'
 import AgentQueueSettings from './AgentQueueSettings'
 import LoginPage from './LoginPage'
 import WorkspaceSwitcher from './WorkspaceSwitcher'
@@ -23,8 +23,9 @@ import BrandsPage from './BrandsPage'
 import { OPEN_IMAGE_TOOL, type ImageIntent } from './imageApi'
 import AiAssistant from './AiAssistant'
 import { OPEN_AI, resetAiFocus } from './aiFocus'
-import { clearToken,getCurrentUser,getToken,type SessionUser } from './api'
-import { aiPage, has, navigate, parseRoute, tabsFor, visibleSections, type Route } from './navigation'
+import { clearToken,getCurrentUser,getToken,type SessionUser,type TeamCreditBalance } from './api'
+import { aiPage, canViewTeamCredits, has, navigate, parseRoute, tabsFor, visibleSections, type Route } from './navigation'
+import { useTeamCreditBalance } from './useTeamCreditBalance'
 import { MoreMenu } from './ui'
 
 function Sidebar({ route, open, close, user, onLogout }: { route: Route; open: boolean; close: () => void; user: SessionUser; onLogout: () => void }) {
@@ -45,8 +46,11 @@ function Sidebar({ route, open, close, user, onLogout }: { route: Route; open: b
   </>
 }
 
-/** One row: where you are, the views of it, and the assistant. */
-function Topbar({ route, user, openMenu, openAI }: { route: Route; user: SessionUser; openMenu: () => void; openAI: () => void }) {
+const creditFormat = new Intl.NumberFormat('zh-CN')
+
+function Topbar({ route, user, balance, openMenu, openAI }: {
+  route: Route; user: SessionUser; balance: TeamCreditBalance | null; openMenu: () => void; openAI: () => void
+}) {
   const tabs = tabsFor(route.section, user), front = tabs.filter(t => !t.more), more = tabs.filter(t => t.more)
   const current = more.find(t => t.id === route.tab.id)
   const go = (id: string) => navigate(`${route.section.id}/${id}`)
@@ -57,11 +61,29 @@ function Topbar({ route, user, openMenu, openAI }: { route: Route; user: Session
       {front.map(t => <button key={t.id} className={route.tab.id === t.id ? 'active' : ''} aria-current={route.tab.id === t.id ? 'page' : undefined} onClick={() => go(t.id)}>{t.label}</button>)}
       {more.length > 0 && <MoreMenu label={current?.label ?? '更多'} active={Boolean(current)}>{close => more.map(t => <button key={t.id} role="menuitem" className={route.tab.id === t.id ? 'active' : ''} onClick={() => { go(t.id); close() }}>{t.label}</button>)}</MoreMenu>}
     </nav>}
-    <button className="ai-shortcut" onClick={openAI}><Sparkles size={16} /><span>问 AI</span></button>
+    <div className="top-actions">
+      <div className="topbar-credits">
+        <span className="topbar-credit-balance" aria-live="polite">
+          <Coins size={16} aria-hidden="true" />
+          {balance?.unlimited ? '积分不限' : <><strong>{balance ? creditFormat.format(balance.credits) : '—'}</strong> 积分</>}
+        </span>
+        {balance && !balance.unlimited && canViewTeamCredits(user) && <a className="topbar-recharge" href="#/settings/credits" onClick={event => {
+          const section = document.getElementById('team-credits-recharge')
+          if (route.section.id === 'settings' && route.tab.id === 'credits' && section) {
+            event.preventDefault()
+            section.scrollIntoView({ block: 'start' })
+            section.focus({ preventScroll: true })
+          }
+        }}>充值</a>}
+      </div>
+      <button className="ai-shortcut" onClick={openAI} aria-label="问 AI"><Sparkles size={16} /><span>问 AI</span></button>
+    </div>
   </header>
 }
 
-function Page({ route: { section, tab }, user, intent, toolKey }: { route: Route; user: SessionUser; intent?: ImageIntent; toolKey: number }) {
+function Page({ route: { section, tab }, user, intent, toolKey, balance, refreshBalance }: {
+  route: Route; user: SessionUser; intent?: ImageIntent; toolKey: number; balance: TeamCreditBalance | null; refreshBalance: () => void
+}) {
   const id = `${section.id}/${tab.id}`
   switch (section.id) {
     case 'home': return <DashboardPage user={user} />
@@ -70,7 +92,7 @@ function Page({ route: { section, tab }, user, intent, toolKey }: { route: Route
     case 'orders': return <OrdersPage user={user} />
     case 'products':
       if (tab.id === 'collect') return <ProductCollectionsPage user={user} />
-      if (tab.id === 'queue') return <AgentQueueSettings user={user} />
+      if (tab.id === 'queue') return <AgentQueueSettings user={user} credits={balance} />
       return <ShopPanel user={user} view="drafts" />
     case 'catalog': return <ProductCatalogPage user={user} />
     case 'images': return tab.id === 'albums' ? <AlbumManagerPage user={user} /> : tab.id === 'brands' ? <BrandsPage /> : tab.id === 'suite' ? <ImageSuitePage key={`suite-${toolKey}`} user={user} intent={intent} /> : <ImageEditPage key={`edit-${toolKey}`} user={user} intent={intent} />
@@ -80,7 +102,7 @@ function Page({ route: { section, tab }, user, intent, toolKey }: { route: Route
   if (id === 'settings/agents') return <PerformancePage user={user} view="agents" />
   if (id === 'settings/rules') return <PerformancePage user={user} view="settings" />
   if (id === 'settings/automation') return <AgentSettingsPage user={user} />
-  if (id === 'settings/credits') return <TeamCreditsPage />
+  if (id === 'settings/credits') return <TeamCreditsPage onBalanceChanged={refreshBalance} />
   if (id === 'settings/users') return <UsersAdminPage user={user} />
   const product = has(user, 'integration:read'), performance = has(user, 'performance:read', 'performance:read_own')
   const operations = id === 'settings/logs'
@@ -102,6 +124,9 @@ export default function App() {
   const [prompt, setPrompt] = useState('')
   // Back from 1688's authorization page (?code=…&state=…): finished here, then on to 店铺授权.
   const [oauthReturn] = useState(() => isAuthorizationReturn())
+  const creditScope = session && !oauthReturn && !hash.startsWith('#/collector-connect')
+    ? `${session.tenantId ?? ''}:${session.id ?? session.sub ?? session.email}` : null
+  const { balance, refresh: refreshBalance } = useTeamCreditBalance(creditScope, hash)
   const openAI = (text = '') => { setPrompt(text); setAiOpen(true) }
   useEffect(() => {
     // An image handed to a tool stays only while that tool is open.
@@ -138,8 +163,8 @@ export default function App() {
   return <div className="app-shell">
     <Sidebar route={route} open={menuOpen} close={() => setMenuOpen(false)} user={session} onLogout={logout} />
     <main className={aiOpen ? 'main ai-visible' : 'main'}>
-      <Topbar route={route} user={session} openMenu={() => setMenuOpen(true)} openAI={() => openAI()} />
-      <div className="page-content"><Page route={route} user={session} intent={imageIntent} toolKey={toolKey} /></div>
+      <Topbar route={route} user={session} balance={balance} openMenu={() => setMenuOpen(true)} openAI={() => openAI()} />
+      <div className="page-content"><Page route={route} user={session} intent={imageIntent} toolKey={toolKey} balance={balance} refreshBalance={refreshBalance} /></div>
     </main>
     <AiAssistant open={aiOpen} close={() => setAiOpen(false)} initialPrompt={prompt} userName={session.displayName} page={aiPage(route)} pageTitle={title} />
   </div>

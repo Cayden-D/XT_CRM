@@ -15,6 +15,7 @@ export type SessionUser = {
   permissions?: string[]
 }
 
+export type TeamCreditBalance = { name: string; unlimited: boolean; credits: number; perImage: number }
 
 
 export type AssignableUser = { id: string; display_name: string; email: string; roles: string[] }
@@ -88,6 +89,10 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
+}
+
+export async function getTeamCreditBalance(signal?: AbortSignal) {
+  return (await request<{ data: TeamCreditBalance }>('/api/users/team', { signal })).data
 }
 
 /** Downloads an authenticated file (e.g. CSV export) without exposing the token in a URL. */

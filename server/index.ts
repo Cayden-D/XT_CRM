@@ -7,6 +7,7 @@ import { startImageWorker } from './integrations/image-workshop.js'
 import { startChatReviewWorker } from './integrations/chat-review.js'
 import {startCategoryRuleChecks} from './integrations/1688-category-rule-worker.js'
 import { startListingSync } from './integrations/1688-listing-sync.js'
+import { startOpCpaySettlement } from './integrations/opcpay-credits.js'
 
 const app = await buildApp()
 let stopCollectionQueue:()=>Promise<void>=async()=>{}
@@ -15,6 +16,7 @@ let stopImageWorker:()=>Promise<void>=async()=>{}
 let stopChatReviewWorker:()=>Promise<void>=async()=>{}
 let stopCategoryRules:()=>Promise<void>=async()=>{}
 let stopListingSync:()=>Promise<void>=async()=>{}
+let stopOpCpaySettlement:()=>Promise<void>=async()=>{}
 
 async function shutdown(signal: string) {
   app.log.info({ signal }, 'Shutting down')
@@ -24,6 +26,7 @@ async function shutdown(signal: string) {
   await stopChatReviewWorker()
   await stopCategoryRules()
   await stopListingSync()
+  await stopOpCpaySettlement()
   await app.close()
   await db.end()
   process.exit(0)
@@ -40,6 +43,7 @@ try {
   stopChatReviewWorker=startChatReviewWorker(error=>app.log.error({err:error},'chat review tick failed'))
   stopCategoryRules=startCategoryRuleChecks(error=>app.log.error({err:error},'1688 category rule check failed'))
   stopListingSync=startListingSync(error=>app.log.error({err:error},'1688 listing sync failed'))
+  stopOpCpaySettlement=startOpCpaySettlement(()=>app.log.error('Alipay credit settlement worker failed'))
 } catch (error) {
   app.log.error(error)
   await db.end()

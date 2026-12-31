@@ -1,130 +1,160 @@
 import { useEffect, useRef, useState } from 'react'
-import { CreditCard, ExternalLink, LoaderCircle, RefreshCw } from 'lucide-react'
+import { CreditCard, LoaderCircle, RefreshCw } from 'lucide-react'
 import { request } from './api'
 
 const endpoint = '/api/users/team/credits/top-up'
 const formatPoints = new Intl.NumberFormat('zh-CN')
 
 type Plan = { skuId: string; priceVersion: number; name: string; price: string; points: number }
-type Operation = {
+type Purchase = {
   actionId: string
   skuId: string | null
   priceVersion: number | null
-  status: 'pending' | 'ready' | 'expired' | 'failed' | 'confirmed' | 'delivered'
+  status: 'pending' | 'ready' | 'checking' | 'expired' | 'failed' | 'paid' | 'delivered' | 'refunded' | 'review' | 'closed'
   amount: number | null
-  purchaseUrl: string | null
+  checkedAt: string | null
+  monitoring: boolean
   qrUrl: string | null
 }
-type TopUp = { enabled: false } | {
-  enabled: true
-  plans: Plan[]
-  balance: number | null
-  transferable: number
-  purchase: Operation | null
-  redeem: Operation | null
-}
+type TopUp = { enabled: false } | { enabled: true; plans: Plan[]; purchase: Purchase | null }
 
 export default function TeamCreditTopUp({ onDelivered }: { onDelivered: () => void }) {
   const [data, setData] = useState<TopUp | null>(null)
+  const [purchase, setPurchase] = useState<Purchase | null>(null)
   const [revision, setRevision] = useState(0)
-  const [busy, setBusy] = useState<'purchase' | 'redeem' | null>(null)
+  const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  const [pollError, setPollError] = useState(false)
   const running = useRef(false)
-  const purchaseAttempt = useRef<(Pick<Plan, 'skuId' | 'priceVersion'> & { actionId: string }) | null>(null)
-  const redeemAttempt = useRef<string | null>(null)
+  const attempt = useRef<(Pick<Plan, 'skuId' | 'priceVersion'> & { actionId: string }) | null>(null)
+  const delivered = useRef<string | null>(null)
+  const notifyDelivery = useRef(onDelivered)
+
+  useEffect(() => { notifyDelivery.current = onDelivered }, [onDelivered])
 
   useEffect(() => {
     const controller = new AbortController()
     setLoading(true)
     request<{ data: TopUp }>(endpoint, { signal: controller.signal })
-      .then(result => { if (!controller.signal.aborted) setData(result.data) })
-      .catch(cause => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '读取支付宝权益失败。') })
+      .then(({ data: result }) => {
+        if (controller.signal.aborted) return
+        setData(result)
+        setPurchase(result.enabled ? result.purchase : null)
+      })
+      .catch(cause => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '读取充值套餐失败。') })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
   }, [revision])
 
-  const refresh = () => { setError(''); setRevision(value => value + 1) }
-  const run = async (kind: 'purchase' | 'redeem', body: object) => {
-    if (running.current) return
-    running.current = true
-    setBusy(kind)
-    setError('')
-    setNotice('')
-    try {
-      const { data: result } = await request<{ data: Operation }>(`${endpoint}/${kind}`, { method: 'POST', body: JSON.stringify(body) })
-      setData(previous => previous?.enabled ? { ...previous, [kind]: result } : previous)
-      if (kind === 'purchase' && result.status !== 'pending') purchaseAttempt.current = null
-      if (kind === 'redeem' && (result.status === 'delivered' || result.status === 'failed')) redeemAttempt.current = null
-      if (result.status === 'delivered') {
-        setNotice(`已转入 ${formatPoints.format(result.amount ?? 0)} 团队积分。`)
-        onDelivered()
-        refresh()
-      } else if (result.status === 'failed' || result.status === 'expired') {
-        setNotice(kind === 'purchase' ? '该购买入口不可用，请刷新权益后重新选择套餐。' : '本次积分转入未完成，请刷新权益后重试。')
-        refresh()
+  const watchedId = purchase?.monitoring && ['ready', 'checking', 'paid', 'expired'].includes(purchase.status) ? purchase.actionId : null
+  useEffect(() => {
+    if (!watchedId) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    const poll = async () => {
+      try {
+        const { data: result } = await request<{ data: Purchase }>(`${endpoint}/purchase/${watchedId}`, { signal: controller.signal })
+        if (controller.signal.aborted) return
+        setPollError(false)
+        setPurchase(current => current?.actionId === watchedId ? result : current)
+      } catch {
+        if (!controller.signal.aborted) setPollError(true)
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(poll, 5000)
       }
+    }
+    timer = setTimeout(poll, 5000)
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [watchedId])
+
+  useEffect(() => {
+    if (purchase?.status !== 'delivered' || delivered.current === purchase.actionId) return
+    delivered.current = purchase.actionId
+    notifyDelivery.current()
+  }, [purchase])
+
+  const buy = async (skuId: string, priceVersion: number, actionId?: string) => {
+    if (running.current) return
+    const previous = attempt.current
+    const id = actionId ?? (previous?.skuId === skuId && previous.priceVersion === priceVersion ? previous.actionId : crypto.randomUUID())
+    attempt.current = { skuId, priceVersion, actionId: id }
+    running.current = true
+    setBusy(true)
+    setError('')
+    setPollError(false)
+    try {
+      const { data: result } = await request<{ data: Purchase }>(`${endpoint}/purchase`, { method: 'POST', body: JSON.stringify(attempt.current) })
+      setPurchase(result)
+      if (result.status !== 'pending') attempt.current = null
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '操作未完成，请重试。')
+      setError(cause instanceof Error ? cause.message : '购买入口暂不可用，请重试。')
     } finally {
       running.current = false
-      setBusy(null)
+      setBusy(false)
     }
   }
-  const buy = (skuId: string, priceVersion: number, actionId?: string) => {
-    const previous = purchaseAttempt.current
-    const id = actionId ?? (previous?.skuId === skuId && previous.priceVersion === priceVersion ? previous.actionId : crypto.randomUUID())
-    purchaseAttempt.current = { skuId, priceVersion, actionId: id }
-    void run('purchase', purchaseAttempt.current)
-  }
-  const redeem = (actionId?: string) => {
-    const id = actionId ?? redeemAttempt.current ?? crypto.randomUUID()
-    redeemAttempt.current = id
-    void run('redeem', { actionId: id })
-  }
 
-  if (!data?.enabled && !error) return null
-  const view = data?.enabled ? data : null
-  const purchase = view?.purchase
-  const transfer = view?.redeem
-  const purchasePending = purchase?.status === 'pending'
-  const transferPending = transfer?.status === 'pending' || transfer?.status === 'confirmed'
-  const disabled = busy !== null || loading
-
-  return <section className="team-credits-recharge" aria-labelledby="team-credits-recharge-title" aria-busy={disabled}>
+  const plans = data?.enabled ? data.plans : []
+  const disabled = busy || loading
+  const checkout = purchase && <CheckoutPanel purchase={purchase} pollError={pollError} disabled={disabled} onRestore={() => {
+    if (purchase.skuId && purchase.priceVersion !== null) void buy(purchase.skuId, purchase.priceVersion, purchase.actionId)
+  }} />
+  const checkoutOnPlan = plans.some(plan => plan.skuId === purchase?.skuId)
+  return <section className="team-credits-recharge" id="team-credits-recharge" tabIndex={-1} aria-labelledby="team-credits-recharge-title" aria-busy={disabled}>
     <div className="team-credits-recharge-heading">
       <h3 id="team-credits-recharge-title"><CreditCard size={17} aria-hidden="true" />支付宝充值</h3>
-      <button className="shop-button" type="button" disabled={disabled} onClick={refresh}>
-        {disabled ? <LoaderCircle className="spin" size={15} aria-hidden="true" /> : <RefreshCw size={15} aria-hidden="true" />}刷新权益
+      <button className="shop-button" type="button" disabled={disabled} onClick={() => {
+        setError(''); setPollError(false); setRevision(value => value + 1)
+      }}>
+        {disabled ? <LoaderCircle className="spin" size={15} aria-hidden="true" /> : <RefreshCw size={15} aria-hidden="true" />}刷新充值
       </button>
     </div>
     {error && <p className="shop-feedback error" role="alert">{error}</p>}
-    {notice && <p className="shop-feedback" role="status">{notice}</p>}
-    {view && <>
-      <div className="team-credits-wallet">
-        <p>支付宝可用积分 <strong>{view.balance !== null ? formatPoints.format(view.balance) : '暂不可查询'}</strong></p>
-        {transferPending ? <button type="button" className="shop-button primary" disabled={disabled} onClick={() => redeem(transfer.actionId)}>继续转入</button>
-          : view.transferable > 0 && <button className="shop-button primary" type="button" disabled={disabled} onClick={() => redeem()}>转入团队积分</button>}
-      </div>
-      {transferPending && <p role="status">上次转入仍在确认中。继续处理会使用原业务编号。</p>}
-      {view.plans.length > 0 && view.balance === 0 && <p>支付宝积分不足，选择一个套餐购买。购买后刷新权益，再转入团队积分。</p>}
-      {view.plans.length > 0 && !purchasePending && <ul className="team-credits-plans">
-        {view.plans.map(plan => <li key={plan.skuId}>
-          <span><strong>{plan.name}</strong><small>{formatPoints.format(plan.points)} 积分</small></span>
-          <button className="shop-button" type="button" disabled={disabled} onClick={() => buy(plan.skuId, plan.priceVersion)} aria-label={`购买${plan.name}，¥${plan.price}`}>¥{plan.price} 购买</button>
-        </li>)}
-      </ul>}
-      {purchasePending && purchase.skuId && purchase.priceVersion !== null && <div className="team-credits-wallet">
-        <p role="status">购买入口待确认。</p>
-        <button className="shop-button" type="button" disabled={disabled} onClick={() => buy(purchase.skuId!, purchase.priceVersion!, purchase.actionId)}>恢复购买入口</button>
-      </div>}
-      {purchase?.status === 'ready' && purchase.purchaseUrl && <div className="team-credits-checkout">
-        <p>完成支付宝购买后，请刷新权益。</p>
-        <a className="shop-button primary" href={purchase.purchaseUrl} target="_blank" rel="noreferrer">打开支付宝<ExternalLink size={14} aria-hidden="true" /></a>
-        {purchase.qrUrl && <a className="shop-button" href={purchase.qrUrl} target="_blank" rel="noreferrer">查看付款二维码</a>}
-      </div>}
-      {view.balance !== null && view.plans.length === 0 && !purchase && <p>当前没有可购买的积分套餐。</p>}
-    </>}
+    {plans.length > 0 ? <ul className="team-credits-plans">
+      {plans.map(plan => <li key={plan.skuId}>
+        <span><strong>{plan.name}</strong><small>{formatPoints.format(plan.points)} 积分</small></span>
+        <button className="shop-button" type="button" disabled={disabled || purchase?.status === 'pending'}
+          onClick={() => void buy(plan.skuId, plan.priceVersion)} aria-label={`购买${plan.name}，¥${plan.price}`}>¥{plan.price} 购买</button>
+        {purchase?.skuId === plan.skuId && checkout}
+      </li>)}
+    </ul> : data && <p>{data.enabled ? '当前没有可购买的积分套餐。' : '支付宝充值暂不可用。'}</p>}
+    {!checkoutOnPlan && checkout}
   </section>
+}
+
+const statusLabels = {
+  pending: '购买入口待确认。',
+  ready: '等待扫码付款',
+  checking: '支付确认中',
+  expired: '二维码已过期',
+  failed: '购买入口暂不可用，请重新选择套餐。',
+  paid: '已支付，积分入账中',
+  delivered: '支付成功',
+  refunded: '订单已退款',
+  review: '订单已支付，积分需要人工核对。',
+  closed: '订单超过平台查单时限，付款结果待核对。',
+}
+
+function CheckoutPanel({ purchase, pollError, disabled, onRestore }: {
+  purchase: Purchase; pollError: boolean; disabled: boolean; onRestore: () => void
+}) {
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null)
+  const qr = purchase.qrUrl
+  const showQr = qr && brokenUrl !== qr
+  return <div className="team-credits-checkout">
+    <div role="status">
+      <strong>{purchase.status === 'delivered'
+        ? `支付成功，已到账 ${formatPoints.format(purchase.amount ?? 0)} 积分`
+        : statusLabels[purchase.status]}</strong>
+      {showQr && <p>请使用支付宝扫码。付款确认后，积分会自动到账。</p>}
+      {purchase.status === 'expired' && purchase.monitoring && <p>已付款的订单仍在自动核实。</p>}
+    </div>
+    {showQr && <img src={qr} alt="支付宝充值二维码" width={192} height={192} referrerPolicy="no-referrer"
+      onError={() => setBrokenUrl(qr)} />}
+    {(purchase.status === 'ready' || purchase.status === 'checking') && !showQr &&
+      <p role="alert">二维码暂时无法显示。{qr && <button type="button" className="shop-button" onClick={() => setBrokenUrl(null)}>重载二维码</button>}</p>}
+    {purchase.status === 'pending' && <button className="shop-button" type="button" disabled={disabled} onClick={onRestore}>恢复购买入口</button>}
+    {pollError && <p>订单状态暂时无法读取，稍后会自动查询。</p>}
+  </div>
 }

@@ -2,7 +2,7 @@ import {useCallback,useEffect,useRef,useState} from 'react'
 import {AlertCircle,Bot,ChevronLeft,ChevronRight,FileText,LoaderCircle,RefreshCw,Search,X} from 'lucide-react'
 import {cancelQueuedCollectedProduct,getAgentQueue,getPublishDraft,retryAgentQueueJob,type AgentAiFill,type AgentQueueJob,type AgentQueueSetting,type PublishDraft} from './1688Api'
 import {DraftEditor} from './1688Page'
-import {request,type SessionUser} from './api'
+import type {SessionUser,TeamCreditBalance} from './api'
 import {canViewTeamCredits,navigate} from './navigation'
 import './1688.css'
 const evidenceNames:Record<string,string>={title:'标题',attributes:'采集属性',image:'图片',inferred:'AI 判断',estimated:'AI 推测（待人工审核）',default:'其它选项',rule:'固定规则'}
@@ -15,14 +15,11 @@ function AiFillReport({fill}:{fill:AgentAiFill}){
   </div>
 }
 const names:Record<AgentQueueJob['status'],string>={queued:'排队中',processing:'处理中',blocked:'需核对',failed:'处理失败',published:'已发布',unknown:'结果待核对',cancelled:'已取消'}
-export default function AgentQueueSettings({user}:{user:SessionUser}){
+export default function AgentQueueSettings({user,credits}:{user:SessionUser;credits:TeamCreditBalance|null}){
  const [shops,setShops]=useState<AgentQueueSetting[]>([]),[jobs,setJobs]=useState<AgentQueueJob[]>([])
  const [loading,setLoading]=useState(true),[busy,setBusy]=useState(false),[error,setError]=useState('')
  const [page,setPage]=useState(1),[pageSize,setPageSize]=useState(20),[total,setTotal]=useState(0),[status,setStatus]=useState(''),[shopId,setShopId]=useState(''),[search,setSearch]=useState(''),[query,setQuery]=useState(''),[detail,setDetail]=useState<AgentQueueJob|null>(null)
  const sequence=useRef(0)
- // Team credits are charged for the listing's modified pictures.
- const [credits,setCredits]=useState<{unlimited:boolean;credits:number;perImage:number}|null>(null)
- useEffect(()=>{request<{data:{unlimited:boolean;credits:number;perImage:number}}>('/api/users/team').then(r=>setCredits(r.data)).catch(()=>{})},[])
  const [draft,setDraft]=useState<{data:PublishDraft;shop:string}|null>(null),[opening,setOpening]=useState('')
  const has=(p:string)=>(user.permissions||[]).some(v=>v==='*'||v===p||v===`${p.split(':')[0]}:*`)
  const canRead=has('integration:read'),canRetry=has('integration:publish')&&has('collection:read')
