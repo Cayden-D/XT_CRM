@@ -1,7 +1,7 @@
 import PurchaseHistoryPanel from './PurchaseHistoryPanel'
 import CatalogPhotos from './CatalogPhotos'
 import ListingAttributeReview from './ListingAttributeReview'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { ExternalLink, LoaderCircle, Plus, X } from 'lucide-react'
 import { ApiError, type SessionUser } from './api'
 import { createCatalogProfile, getCatalogListing, type CatalogListingDetail } from './productAttributesApi'
@@ -10,7 +10,29 @@ import './productAttributes.css'
 
 const message = (cause: unknown) => cause instanceof ApiError || cause instanceof Error ? cause.message : '操作未完成，请稍后重试。'
 const can = (user: SessionUser, name: string) => (user.permissions || []).some(v => v === '*' || v === name || v === `${name.split(':')[0]}:*`)
-const statusNames: Record<string, string> = { published: '在售', 'member expired': '已过期', expired: '已过期', auditing: '审核中', new: '新发布', TBD: '待处理' }
+const statusNames: Record<string, string> = { published: '在售', 'member expired': '已过期', expired: '已过期', auditing: '审核中', new: '新发布', submitted: '已提交', tbd: '待处理' }
+
+export function CatalogOfferLink({ offerId, className = 'catalog-link' }: { offerId: string; className?: string }) {
+  if (!/^\d{1,20}$/.test(offerId)) return null
+  return <a className={className} href={`https://detail.1688.com/offer/${offerId}.html`} target="_blank" rel="noreferrer"><ExternalLink size={14}/>在 1688 查看</a>
+}
+
+export function CatalogPlatformInfo({ listing: l, actions }: { listing: CatalogListingDetail['listing']; actions?: ReactNode }) {
+  return (
+  <section className="attr-section" aria-label="平台信息">
+    <div className="attr-head"><div><p className="kicker">1688 · 同步于 {new Date(l.synced_at).toLocaleString('zh-CN')}</p><h3>平台信息</h3></div>
+      {actions && <div className="attr-actions">{actions}</div>}</div>
+    {l.images.length > 0 && <div className="catalog-images">{l.images.slice(0, 8).map(url => <img key={url} src={url} alt="" loading="lazy" referrerPolicy="no-referrer" />)}</div>}
+    <dl className="catalog-facts">
+      <div><dt>状态</dt><dd>{statusNames[l.status.trim().toLowerCase()] ?? l.status}</dd></div><div><dt>店铺</dt><dd>{l.shop ?? '—'}</dd></div><div><dt>商品 ID</dt><dd>{l.offer_id}</dd></div><div><dt>货号</dt><dd>{l.cargo_number ?? '—'}</dd></div><div><dt>类目</dt><dd>{l.category ?? '—'}</dd></div>
+      <div><dt>库存</dt><dd>{l.stock ?? '—'}{l.unit ?? ''}</dd></div><div><dt>起订量</dt><dd>{l.min_order ?? '—'}</dd></div><div><dt>发货地</dt><dd>{l.send_address ?? '—'}</dd></div>
+      {l.price_ranges.length > 0 ? <div><dt>阶梯价</dt><dd>{l.price_ranges.map(p => `≥${p.start ?? 1} ¥${p.price}`).join('；')}</dd></div> : <div><dt>参考价</dt><dd>{l.reference_price != null ? `¥${l.reference_price}` : '—'}</dd></div>}
+    </dl>
+    {l.attributes.length > 0 && <><h4 className="catalog-subtitle">平台属性（{l.attributes.length}）</h4><dl className="catalog-attrs">{l.attributes.map((a, i) => <div key={`${a.name}-${i}`}><dt>{a.name}</dt><dd>{a.value}</dd></div>)}</dl></>}
+    {l.skus.length > 0 && <><h4 className="catalog-subtitle">规格（{l.skus.length}）</h4><div className="shop-table-scroll"><table className="shop-table"><thead><tr><th>规格</th><th>价格</th><th>库存</th></tr></thead><tbody>{l.skus.map((s, i) => <tr key={s.spec_id ?? i}><td>{s.attributes.map(a => a.value).join(' / ') || s.spec_id || '—'}</td><td>{s.price != null ? `¥${s.price}` : '—'}</td><td>{s.stock ?? '—'}</td></tr>)}</tbody></table></div></>}
+  </section>
+  )
+}
 
 /** What the shop adds to a platform product: mounted once the CRM record exists. */
 function ProfileEditor({ productId, category, canEdit, onSaved, setError }: { productId: string; category: string | null; canEdit: boolean; onSaved: (text: string) => void; setError: (text: string) => void }) {
@@ -45,18 +67,7 @@ export default function CatalogDetail({ user, listingId, close, changed, openPla
       {!detail && !error && <div className="shop-empty"><LoaderCircle size={24} className="spin" /></div>}
       {l && <>
         <CatalogPhotos kind="listing" id={listingId} editable={canEdit} changed={()=>changed()}/>
-        <section className="attr-section" aria-label="平台信息">
-          <div className="attr-head"><div><p className="kicker">1688 · 同步于 {new Date(l.synced_at).toLocaleString('zh-CN')}</p><h3>平台信息</h3></div>
-            <div className="attr-actions"><a className="catalog-link" href={`https://detail.1688.com/offer/${l.offer_id}.html`} target="_blank" rel="noreferrer"><ExternalLink size={14} />在 1688 查看</a>{openPlatform && <button type="button" onClick={openPlatform}>库存与平台操作</button>}</div></div>
-          {l.images.length > 0 && <div className="catalog-images">{l.images.slice(0, 8).map(url => <img key={url} src={url} alt="" loading="lazy" referrerPolicy="no-referrer" />)}</div>}
-          <dl className="catalog-facts">
-            <div><dt>状态</dt><dd>{statusNames[l.status] ?? l.status}</dd></div><div><dt>店铺</dt><dd>{l.shop ?? '—'}</dd></div><div><dt>商品 ID</dt><dd>{l.offer_id}</dd></div><div><dt>货号</dt><dd>{l.cargo_number ?? '—'}</dd></div><div><dt>类目</dt><dd>{l.category ?? '—'}</dd></div>
-            <div><dt>库存</dt><dd>{l.stock ?? '—'}{l.unit ?? ''}</dd></div><div><dt>起订量</dt><dd>{l.min_order ?? '—'}</dd></div><div><dt>发货地</dt><dd>{l.send_address ?? '—'}</dd></div>
-            {l.price_ranges.length > 0 ? <div><dt>阶梯价</dt><dd>{l.price_ranges.map(p => `≥${p.start ?? 1} ¥${p.price}`).join('；')}</dd></div> : <div><dt>参考价</dt><dd>{l.reference_price != null ? `¥${l.reference_price}` : '—'}</dd></div>}
-          </dl>
-          {l.attributes.length > 0 && <><h4 className="catalog-subtitle">平台属性（{l.attributes.length}）</h4><dl className="catalog-attrs">{l.attributes.map((a, i) => <div key={`${a.name}-${i}`}><dt>{a.name}</dt><dd>{a.value}</dd></div>)}</dl></>}
-          {l.skus.length > 0 && <><h4 className="catalog-subtitle">规格（{l.skus.length}）</h4><div className="shop-table-scroll"><table className="shop-table"><thead><tr><th>规格</th><th>价格</th><th>库存</th></tr></thead><tbody>{l.skus.map((s, i) => <tr key={s.spec_id ?? i}><td>{s.attributes.map(a => a.value).join(' / ') || s.spec_id || '—'}</td><td>{s.price != null ? `¥${s.price}` : '—'}</td><td>{s.stock ?? '—'}</td></tr>)}</tbody></table></div></>}
-        </section>
+        <CatalogPlatformInfo listing={l} actions={<><CatalogOfferLink offerId={l.offer_id}/>{openPlatform && <button type="button" onClick={openPlatform}>库存与平台操作</button>}</>}/>
         <PurchaseHistoryPanel scope={{kind:'listing',id:listingId}} user={user}/>
         {can(user,'integration:read')&&<ListingAttributeReview listingId={listingId} editable={can(user,'integration:manage')&&can(user,'integration:publish')} updated={()=>{void load();changed('平台属性已更新并回读确认。')}}/>}
         {detail.product

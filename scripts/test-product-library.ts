@@ -237,6 +237,33 @@ try{
   assert.ok((await list()).data.some((p:any)=>p.id===id),'standalone manually saved products remain visible')
   await db.query("UPDATE integration_1688_listings SET status='published' WHERE id=$1",[listing])
   assert.equal((await list(`?connectionId=${shop.id}`)).data[0].id,profileId,'republished offers return to the directory')
+  const details=async(productId:string)=>(await call('GET',`/api/products/library/products/${productId}`)).json().data
+  assert.equal((await details(id)).from_collection,false)
+  const linkedDetails=await details(profileId)
+  assert.equal(linkedDetails.system_publication,null,'sync and binding do not imply system publication')
+  assert.deepEqual(new Set(linkedDetails.listings.map((l:any)=>l.connection_id)),new Set([shop.id,secondShop.id]))
+  // A collected product can exist in the directory before the publish result is known.
+  await db.query(`INSERT INTO collected_products(tenant_id,source,source_product_id,source_url,title,collected_by,product_id,use_default_listing_shop)
+    VALUES($1,'1688','777777','https://detail.1688.com/offer/777777.html','采集测试',$2,$3,false)`,[t,actor,id])
+  const publication=(await db.query(`INSERT INTO integration_1688_publish_drafts(tenant_id,connection_id,product_id,cat_id,scene,platform_schema,data_body,status)
+    VALUES($1,$2,$3,'101','cbu','{}','{}','unknown') RETURNING id`,[t,shop.id,id])).rows[0].id
+  const pending=await details(id)
+  assert.equal(pending.from_collection,true);assert.equal(pending.system_publication,'pending')
+  assert.deepEqual(pending.listings,[]);assert.deepEqual(pending.unsynced_offers,[])
+
+  // A confirmed destination ID can be shown before sync. The collected source ID is never used in its place.
+  await db.query("UPDATE integration_1688_publish_drafts SET status='published',offer_id='789012' WHERE id=$1",[publication])
+  const confirmed=await details(id)
+  assert.equal(confirmed.system_publication,'published')
+  assert.deepEqual(confirmed.unsynced_offers.map((l:any)=>[l.connection_id,l.offer_id]),[[shop.id,'789012']])
+  const offerRow=(await db.query(`INSERT INTO integration_1688_listings(tenant_id,connection_id,offer_id,title,status,snapshot,product_id)
+    VALUES($1,$2,'789012','目标店铺商品','published',$3,$4) RETURNING id`,[t,shop.id,JSON.stringify({attributes:[{attributeName:'材质',value:'ABS'}]}),id])).rows[0].id
+  const synced=await details(id)
+  assert.deepEqual(synced.unsynced_offers,[])
+  assert.deepEqual(synced.listings.map((l:any)=>[l.id,l.connection_id,l.offer_id]),[[offerRow,shop.id,'789012']])
+  assert.deepEqual((await call('GET',`/api/products/catalog/listings/${offerRow}`)).json().data.listing.attributes,[{name:'材质',value:'ABS'}])
+  await db.query("UPDATE integration_1688_listings SET status='deleted',deletion_state='deleted' WHERE id=$1",[offerRow])
+  assert.deepEqual((await details(id)).unsynced_offers,[],'deleted listings do not regain a link from a historical draft')
   assert.deepEqual(financials({salePrice:.3,costPrice:.1,taxFee:.1,otherFee:0}).profit,.1)
   assert.equal(financials({salePrice:0,costPrice:2,taxFee:0,otherFee:0}).margin,null)
   assert.equal(financials({salePrice:1,costPrice:2,taxFee:0,otherFee:0}).profit,-1)

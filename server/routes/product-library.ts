@@ -38,10 +38,22 @@ async function detail(id:string,t:string,client:any=db){
   const variants=(await client.query('SELECT * FROM product_variants WHERE product_id=$1 AND tenant_id=$2 ORDER BY position,id',[id,t])).rows
   const attributes=await loadProductData(t,id,client)
   const prices=(await client.query('SELECT * FROM product_prices WHERE tenant_id=$1 AND product_id=$2 ORDER BY min_quantity',[t,id])).rows
-  const listings=(await client.query(`SELECT l.id,l.offer_id,l.status,c.display_name AS shop FROM integration_1688_listings l JOIN integration_1688_connections c ON c.id=l.connection_id WHERE l.product_id=$1 AND l.tenant_id=$2 AND ${live} ORDER BY l.id`,[id,t])).rows
+  const listings=(await client.query(`SELECT l.id,l.connection_id,l.offer_id,l.status,l.deletion_state,c.display_name AS shop
+    FROM integration_1688_listings l JOIN integration_1688_connections c ON c.id=l.connection_id AND c.tenant_id=l.tenant_id
+    WHERE l.product_id=$1 AND l.tenant_id=$2 AND ${live} ORDER BY (${catalogLive}) DESC,l.synced_at DESC,l.id`,[id,t])).rows
+  const source=(await client.query(`SELECT EXISTS(SELECT 1 FROM collected_products cp WHERE cp.tenant_id=$2 AND cp.product_id=$1) AS from_collection,
+    CASE WHEN EXISTS(SELECT 1 FROM integration_1688_publish_drafts d WHERE d.tenant_id=$2 AND d.product_id=$1 AND d.status='published' AND d.offer_id ~ '^[0-9]{1,20}$') THEN 'published'
+         WHEN EXISTS(SELECT 1 FROM integration_1688_publish_drafts d WHERE d.tenant_id=$2 AND d.product_id=$1 AND d.status IN ('submitting','unknown')) THEN 'pending'
+    END AS system_publication`,[id,t])).rows[0]
+  // Old successful submissions can have a confirmed ID before a listing snapshot exists.
+  const unsyncedOffers=(await client.query(`SELECT d.id,d.connection_id,d.offer_id,c.display_name AS shop
+    FROM integration_1688_publish_drafts d JOIN integration_1688_connections c ON c.id=d.connection_id AND c.tenant_id=d.tenant_id
+    WHERE d.product_id=$1 AND d.tenant_id=$2 AND d.status='published' AND d.offer_id ~ '^[0-9]{1,20}$'
+      AND NOT EXISTS(SELECT 1 FROM integration_1688_listings l WHERE l.tenant_id=d.tenant_id AND l.connection_id=d.connection_id AND l.offer_id=d.offer_id)
+    ORDER BY d.updated_at DESC,d.id`,[id,t])).rows
   const refs=[...(p.images??[]),...(p.detail_images??[]),...variants.map((v:Json)=>v.image_url)]
   const [map,covers]=await Promise.all([imageMap(refs,t),catalogCoverUrls(t,[{key:id,product_id:id,listing_id:null}])])
-  return {...p,prices,catalog_cover_url:covers.get(id)??null,image_previews:Object.fromEntries(refs.filter((r:unknown)=>typeof r==='string').map((r:string)=>[r,displayImage(r,map)])),image_refs:p.images??[],detail_image_refs:p.detail_images??[],images:(p.images??[]).map((r:string)=>displayImage(r,map)).filter(Boolean),detail_images:(p.detail_images??[]).map((r:string)=>displayImage(r,map)).filter(Boolean),variants:variants.map((v:Json)=>({...v,image_ref:v.image_url,image_url:v.image_url?displayImage(v.image_url,map):null,financials:variantFinancials(v,p)})),...attributes,listings,financials:productFinancials(p)}
+  return {...p,prices,catalog_cover_url:covers.get(id)??null,image_previews:Object.fromEntries(refs.filter((r:unknown)=>typeof r==='string').map((r:string)=>[r,displayImage(r,map)])),image_refs:p.images??[],detail_image_refs:p.detail_images??[],images:(p.images??[]).map((r:string)=>displayImage(r,map)).filter(Boolean),detail_images:(p.detail_images??[]).map((r:string)=>displayImage(r,map)).filter(Boolean),variants:variants.map((v:Json)=>({...v,image_ref:v.image_url,image_url:v.image_url?displayImage(v.image_url,map):null,financials:variantFinancials(v,p)})),...attributes,...source,listings,unsynced_offers:unsyncedOffers,financials:productFinancials(p)}
 }
 
 async function save(r:FastifyRequest,id?:string){
