@@ -340,7 +340,7 @@ export function ImageAutomationSettings({editable}:{editable:boolean}) {
     </div>}
     {settings && <div className="iw-hero-badges">
       <b id="sku-restyle-title">SKU 图微调</b>
-      <small id="sku-restyle-help">优先微调拍摄角度，也可调整背景或文字排版。生成后直接交给自动上架，效果可人工查看。共用原图的 SKU 只生成一次，每件商品最多处理 30 张不同原图。</small>
+      <small id="sku-restyle-help">保留同一款商品和规格，允许合理增删文字，也可调整视角、光影和场景。出图接近原图时，会保留编辑结果并重新构图。共用原图的 SKU 只生成一次，每件商品最多处理 30 张不同原图。</small>
       <label className="agent-switch"><input type="checkbox" role="switch" aria-labelledby="sku-restyle-title" aria-describedby="sku-restyle-help" checked={settings.auto_restyle_sku ?? false} disabled={!editable || busy || (!settings.auto_restyle_sku && (!settings.auto_replace || services?.apimart === false))} onChange={e => { if (e.target.checked) { setAgreed(false); setConfirming('sku') } else void save({ autoRestyleSku:false }) }}/><span>{settings.auto_restyle_sku ? '已开启' : '已关闭'}</span></label>
       {!settings.auto_replace && <small>请先开启 AI 图片自动处理；总开关关闭时不创建新的 SKU 微调任务。</small>}
     </div>}

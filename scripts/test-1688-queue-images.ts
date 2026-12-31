@@ -27,6 +27,7 @@ let ossFailures = 0
 const [{ db }, { saveConnection }, { runClaimedCollectionQueueJob, resumeImageBlockedJobs }, workshop] = await Promise.all([import('../server/db.js'), import('../server/integrations/1688.js'), import('../server/integrations/1688-collection-queue.js'), import('../server/integrations/image-workshop.js')])
 const app = await (await import('../server/app.js')).buildApp()
 const png = await sharp({ create: { width: 800, height: 800, channels: 3, background: '#cfd8dc' } }).png().toBuffer()
+const skuWhiteReference = await sharp({ create: { width: 800, height: 800, channels: 3, background: '#f9d9a8' } }).png().toBuffer()
 const schema = { global: { systemParam: { catId: '101' } }, data: { title: { fields: { label: '标题', required: true, maxLength: 100 } }, primaryPicture: { fields: { label: '主图', required: true, maxItems: 5 } }, description: { fields: { label: '详情', required: true, value: { detailList: [{ id: '0', title: '图文详情', content: null, contentUrl: null, isRequired: true }], smartDetail: { kept: true }, sizeTableDescriptionBlackIdList: '[1]' } } }, catProp: { fields: { label: '属性', dataSource: [{ name: 'p-brand', label: '品牌', uiType: 'input' }] } }, beginAmount: { fields: { label: '最小起订量' } }, saleProp: { fields: { dataSource: [{ name: 'p-3216', propertyId: 3216, label: '颜色', required: true, supportImg: true, customizable: true, fieldType: 'string' }] } }, skuTable: { fields: { column: [] } }, officialLogistics: { fields: { label: '件重尺' } }, priceRange: { fields: { label: '报价', required: true, column: [{ name: 'pricerange_beginAmount', required: true, uiType: 'cbunumber' }, { name: 'pricerange_price', required: true, uiType: 'cbunumber' }] } } } }
 const failedTasks = new Set<string>()
 const submissions: { id:string; body:any }[] = []
@@ -68,7 +69,10 @@ globalThis.fetch = async (input, init) => {
     return reply({ code: 200, data: { id, status: 'completed', progress: 100, cost: 0.01, result: { images: [{ url: ['https://upload.apimart.fixture/f/image/x.png'], expires_at: 1789000000 }] } } })
   }
   // The collected SKU picture, read so it can be copied into the shop album.
-  if (url === 'https://cbu01.alicdn.com/img/ibank/sku-mark.jpg') return new Response(png, { status: 200, headers: { 'content-type': 'image/png', 'content-length': String(png.length) } })
+  if (/^https:\/\/cbu01\.alicdn\.com\/img\/ibank\/sku-(mark|white)\.jpg$/.test(url)) {
+    const source = url.endsWith('sku-mark.jpg') ? png : skuWhiteReference
+    return new Response(source, { status: 200, headers: { 'content-type': 'image/png', 'content-length': String(source.length) } })
+  }
   // Album copies are read back after upload; `unreachable` makes the next reads fail.
   if (/^https:\/\/cbu01\.alicdn\.com\/img\/ibank\/album-\d+\.jpg$/.test(url)) { if (unreachable > 0) { unreachable--; return new Response('', { status: 404 }) } return new Response(png, { status: 200, headers: { 'content-type': 'image/png', 'content-length': String(png.length) } }) }
   if (url.startsWith('https://upload.apimart.fixture/')) return new Response(png, { status: 200, headers: { 'content-type': 'image/png', 'content-length': String(png.length) } })
@@ -486,23 +490,46 @@ try {
   assert.equal(skuJob.status,'queued',skuJob.message)
   assert.match(skuJob.message,/微调 2 张 SKU 图/)
   assert.equal((await db.query('SELECT count(*)::int AS n FROM image_assets WHERE batch_id=$1',[skuJob.report.imageBatch])).rows[0].n,10)
+  await db.query(`UPDATE image_assets SET prompt='旧版测试：原样保留文案',options=options||'{"skuRestyleVersion":"3"}'::jsonb
+    WHERE batch_id=$1 AND operation='sku_restyle' AND source_url=$2`,[skuJob.report.imageBatch,cdn('sku-mark')])
   await setSkuRestyle(false) // changing the setting cannot change an in-flight batch
   for(let i=0;i<8;i++)await drain()
   const skuAssets=(await db.query("SELECT * FROM image_assets WHERE collected_product_id=$1 AND operation='sku_restyle' ORDER BY source_url",[skuSource])).rows
   assert.equal(skuAssets.length,2)
   assert.ok(skuAssets.every(a=>a.status==='completed'))
-  assert.ok(skuAssets.every(a=>a.options.skuRestyleVersion==='2'))
+  assert.ok(skuAssets.every(a=>a.options.skuRestyleVersion==='4'&&a.prompt.includes('重新设计一版电商展示图')))
   assert.ok(skuAssets.every(a=>a.options.brand===undefined&&a.options.heroFrame===undefined))
   const black=skuAssets.find(a=>a.source_url===cdn('sku-mark')),white=skuAssets.find(a=>a.source_url===cdn('sku-white'))
-  assert.deepEqual([black.attempts,white.attempts],[1,1],'identical fixture results are accepted on the first generation')
+  assert.deepEqual([black.attempts,white.attempts],[1,1],'similarity does not trigger a second paid generation')
+  assert.match(black.findings.reason,/有色背景重新构图/)
+  assert.doesNotMatch(white.findings.reason,/有色背景重新构图/,'keep a visibly changed model result')
+  const blackPixels=await sharp(objects.get(black.oss_key)!).removeAlpha().raw().toBuffer()
+  const whitePixels=await sharp(objects.get(white.oss_key)!).removeAlpha().raw().toBuffer()
+  const center=(400*800+400)*3
+  assert.deepEqual([...blackPixels.subarray(center,center+3)],[207,216,220],'the source content keeps its color')
+  assert.deepEqual([...blackPixels.subarray(-3)],[117,146,169],'the near-copy receives a visible new canvas')
+  assert.deepEqual([...whitePixels.subarray(-3)],[207,216,220],'an edited result is published without an extra frame')
+  const {skuPresentation}=await import('../server/integrations/sku-image-restyle.js')
+  const recompressed=await sharp(png).jpeg({quality:64}).toBuffer()
+  assert.equal((await skuPresentation({png,width:800,height:800},recompressed)).layoutAdded,true,'encoding changes do not count as visual changes')
+  assert.equal((await skuPresentation({png,width:800,height:800},null)).layoutAdded,true,'an unavailable original does not block visual changes')
+  const copyBlock=await sharp({create:{width:120,height:80,channels:3,background:'#202020'}}).png().toBuffer()
+  const withCopy=await sharp(png).composite([{input:copyBlock,left:340,top:360}]).png().toBuffer()
+  for(const [edited,reference,pixel] of [[png,withCopy,[207,216,220]],[withCopy,png,[32,32,32]]] as const) {
+    const laidOut=await skuPresentation({png:edited,width:800,height:800},reference)
+    assert.equal(laidOut.layoutAdded,true,'a localized copy edit can still receive the larger layout change')
+    const pixels=await sharp(laidOut.png).removeAlpha().raw().toBuffer()
+    assert.deepEqual([...pixels.subarray(center,center+3)],pixel,'the fallback keeps both added and removed copy from the model')
+  }
   assert.equal(visionCalls,beforeSkuVision,'SKU pictures skip automatic visual review')
   assert.deepEqual(black.options.skuVariantIds.slice().sort(),[originalSkuRows[0].id,originalSkuRows[2].id].sort())
   assert.deepEqual(white.options.skuVariantIds,[originalSkuRows[1].id])
   assert.equal(submits-beforeSkuSubmits,10,'eight main/detail plus two SKU originals')
-  const skuSubmissions=submissions.slice(beforeSkuSubmits).filter(s=>s.body.prompt.includes('对这张 SKU 原图做轻量编辑'))
+  const skuSubmissions=submissions.slice(beforeSkuSubmits).filter(s=>s.body.prompt.includes('重新设计一版电商展示图'))
   assert.equal(skuSubmissions.length,2)
   assert.ok(skuSubmissions.every(s=>s.body.image_urls.length===1&&[cdn('sku-mark'),cdn('sku-white')].includes(s.body.image_urls[0])))
-  assert.ok(skuSubmissions.every(s=>/另一个合适的机位/.test(s.body.prompt)&&/不换款、不改色/.test(s.body.prompt)&&/不新增参数/.test(s.body.prompt)))
+  assert.ok(skuSubmissions.every(s=>/至少一处一眼可见/.test(s.body.prompt)&&/拍摄视角、构图、光影/.test(s.body.prompt)
+    &&/合理删除促销语/.test(s.body.prompt)&&/重写或添加简短文字/.test(s.body.prompt)&&/同一款实物/.test(s.body.prompt)))
   skuUploadFailures=3
   const beforeSkuUpload=albumUploads
   const uploadingSku=await run(skuSource)

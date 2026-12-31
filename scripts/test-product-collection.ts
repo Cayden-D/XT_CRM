@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { buildApp } from '../server/app.js'
 import { db } from '../server/db.js'
 import { saveConnection } from '../server/integrations/1688.js'
+import { collectionSkuView } from '../shared/collection-sku-view.js'
 
 // Runs in its own tenant: the real tenant may have 采集后自动上品 switched on, which queues every import for the live
 // worker and made the final delete fail with QUEUE_ACTIVE (leaving the fixture behind).
@@ -35,7 +36,49 @@ try{
   try{const other=`Bearer ${app.jwt.sign({sub:testUserId,tenantId:otherTenant,email:'t',displayName:'t',roles:[],permissions:['*']})}`
     assert.equal((await app.inject({method:'GET',url:`/api/product-collections?search=${marker}`,headers:{authorization:other}})).json().total,0)}finally{await db.query('DELETE FROM tenants WHERE id=$1',[otherTenant])}
   const audits=await db.query<{action:string}>(`SELECT action FROM audit_logs WHERE entity_type='collected_product' AND entity_id=$1 ORDER BY created_at`,[collectionId]);assert.deepEqual(audits.rows.map(row=>row.action),['collection.import','collection.import','collection.delete'])
-  console.log(JSON.stringify({fullProductCollector:'ok',collectorSession:'ok',collectorKey:'ok',firstImport:'ok',idempotentUpdate:'ok',productMediaAndSeller:'ok',variantSnapshot:'ok',invalidKey:'ok',queueGuard:'ok',isolation:'ok',collectionAudit:3}))
+  const styles=['文字款','纯色款','柠檬黄','银灰色','中号','大号']
+  const specs=['一个装','两个装','三个装','五个装','六个装','一个装加铲']
+  const styleOptions=styles.map((name,i)=>({name,image:`https://cbu01.alicdn.com/img/style-${i}.jpg`}))
+  const skuProps=[{name:'颜色',values:styleOptions},
+    {name:'规格',values:specs.map(name=>({name}))}]
+  const combinations=styles.flatMap((style,i)=>specs.map((spec,j)=>{
+    const label=`${style} > ${spec}`
+    return {externalSkuId:`sku-${i}-${j}`,label,attributes:{规格:label},price:(i+1)*10+j,stock:i===0&&j===0?0:100+i+j}
+  })).reverse()
+  const groupedImport=await app.inject({method:'POST',url:'/api/product-collections/import',headers:{'x-collector-key':collectorKey},
+    payload:{...payload,sourceProductId:randomUUID(),targetConnectionId:null,skuProps,variants:combinations}})
+  assert.equal(groupedImport.statusCode,201,groupedImport.body)
+  const stored=await app.inject({method:'GET',url:`/api/product-collections/${groupedImport.json().data.id}`,headers:{authorization}})
+  const snapshot=stored.json().data as {
+    product:{sku_props:unknown;source:string}
+    variants:{id:string;external_sku_id:string;label:string;attributes:Record<string,string>;image_url:string|null;price:string;stock:string|null}[]
+  }
+  assert.equal(snapshot.variants.length,36,'preserve the recorded SKU combinations')
+  const view=collectionSkuView(snapshot.product.sku_props,snapshot.variants,snapshot.product.source)
+  assert.equal(view.styleCount,6)
+  assert.deepEqual(view.groups.map(group=>group.label),styles,'use the declaration order, not the SKU map insertion order')
+  for(const [i,group] of view.groups.entries()) {
+    assert.deepEqual(group.rows.map(row=>row.label),specs)
+    assert.equal(group.image,styleOptions[i].image)
+    assert.deepEqual(group.rows.map(row=>Number(row.variant.price)),specs.map((_,j)=>(i+1)*10+j))
+  }
+  assert.notEqual(view.groups[0].rows[0].variant.stock,null)
+  assert.equal(Number(view.groups[0].rows[0].variant.stock),0)
+  const missingA=snapshot.variants.filter(variant=>variant.external_sku_id!=='sku-0-4')
+  const malformed={...missingA[0],id:randomUUID(),label:'来源未标明规格',attributes:{}}
+  const sparse=collectionSkuView(skuProps,[...missingA,malformed],'1688')
+  assert.equal(sparse.styleCount,6)
+  assert.equal(sparse.groups[0].rows.length,5,'absent combinations must not be created')
+  assert.equal(sparse.groups.at(-1)?.rows[0].variant.id,malformed.id,'unmapped rows must stay visible')
+  const legacy=collectionSkuView([],missingA,'1688')
+  assert.equal(legacy.styleCount,6,'old snapshots without sku_props can use repeated source labels')
+  const partial=collectionSkuView([skuProps[0]],missingA,'1688')
+  assert.equal(partial.styleCount,6,'a known leading style still groups when the secondary metadata is absent')
+  assert.equal(partial.groups[0].rows.some(row=>row.label===specs[0]),true)
+  const oneSpec=collectionSkuView([{name:'规格',values:[{name:specs[0]}]}],[{...missingA[0],label:specs[0],attributes:{规格:specs[0]}}],'1688')
+  assert.equal(oneSpec.styleCount,0,'a standalone pack size is a specification, not a style selector')
+  assert.equal(oneSpec.groups[0].rows[0].label,specs[0])
+  console.log(JSON.stringify({fullProductCollector:'ok',collectorSession:'ok',collectorKey:'ok',firstImport:'ok',idempotentUpdate:'ok',productMediaAndSeller:'ok',variantSnapshot:'ok',groupedSkuSnapshot:'ok',invalidKey:'ok',queueGuard:'ok',isolation:'ok',collectionAudit:3}))
 }finally{
   // Deleting the tenant removes everything the run created (collections, variants, jobs, keys, user), even after a failure.
   if(tenantId){await db.query('DELETE FROM audit_logs WHERE tenant_id=$1',[tenantId]);await db.query('DELETE FROM tenants WHERE id=$1',[tenantId])}

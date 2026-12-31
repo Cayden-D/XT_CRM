@@ -1,4 +1,4 @@
-import { LEGACY_SKU_REVIEW_ERRORS } from './sku-image-restyle.js'
+import { LEGACY_SKU_REVIEW_ERRORS, skuPresentation, skuRestylePrompt, SKU_RESTYLE_VERSION } from './sku-image-restyle.js'
 import { isGviewProductImage } from '../../shared/1688-image-host.js'
 import { randomUUID } from 'node:crypto'
 import sharp from 'sharp'
@@ -108,11 +108,11 @@ export async function resizeImage(bytes: Buffer, width: number, height: number, 
   return { png, width, height }
 }
 
-export async function download(url: string, limit = 25_000_000, follow?: (location: string) => string) {
+export async function download(url: string, limit = 25_000_000, follow?: (location: string) => string, timeoutMs = 60_000) {
   let response: Response | undefined, current = url
   // Redirects are refused, except for generated results, where each hop is checked again (`follow`), at most three.
   for (let hop = 0; hop <= 3; hop++) {
-    try { response = await fetch(current, { redirect: follow ? 'manual' : 'error', signal: AbortSignal.timeout(60_000) }) } catch { throw new IntegrationError('IMAGE_DOWNLOAD_FAILED', '生成图片下载失败（网络连接失败或超时）。', 502) }
+    try { response = await fetch(current, { redirect: follow ? 'manual' : 'error', signal: AbortSignal.timeout(timeoutMs) }) } catch { throw new IntegrationError('IMAGE_DOWNLOAD_FAILED', '生成图片下载失败（网络连接失败或超时）。', 502) }
     const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null
     if (!follow || !location) break
     if (hop === 3) throw new IntegrationError('IMAGE_DOWNLOAD_FAILED', '生成图片下载失败（跳转次数过多）。', 502)
@@ -364,8 +364,18 @@ async function complete(asset: Asset, png: Buffer, cost?: number, storedKey?: st
   const decoded = await toPng(png)
   let { width, height } = decoded
   const mode = asset.operation === 'suite_hero' ? asset.options.heroFrame : undefined
-  let normalized = decoded.png
-  if (mode && asset.options.heroContentLayout === HERO_CONTENT_LAYOUT) {
+  let normalized: Buffer = decoded.png
+  let skuLayoutAdded = false
+  if (asset.operation === 'sku_restyle') {
+    let original: Buffer | null = null
+    try {
+      if (asset.source_url) original = await download(sourceUrl(asset.source_url), 15_000_000, undefined, 5000)
+    } catch { /* An untrusted or unavailable reference can still use the locally composed layout. */ }
+    const presentation = await skuPresentation(decoded, original)
+    ;({ png: normalized, width, height, layoutAdded: skuLayoutAdded } = presentation)
+    if (skuLayoutAdded) storedKey = undefined
+  }
+  else if (mode && asset.options.heroContentLayout === HERO_CONTENT_LAYOUT) {
     const canvas = heroCanvas(asset.options.size ?? '1:1', asset.options.resolution ?? '1k')
     const frame = mode === CUSTOM_HERO_FRAME ? await readImage(asset.options.heroFrameKey, asset.tenant_id) : undefined
     normalized = await composeHeroContent(decoded.png, canvas.width, canvas.height, mode, frame, asset.options.heroFrameInsets)
@@ -377,7 +387,8 @@ async function complete(asset: Asset, png: Buffer, cost?: number, storedKey?: st
   const key = storedKey ?? await storeImage(asset.tenant_id, asset.id, normalized)
   let finding: Finding | undefined
   // Made for automatic listing with AI images on: the owner chose to publish generated pictures without screening.
-  if (asset.options.unchecked) finding = { readable: true, watermark: false, rightsRisk: false, reason: '自动上架图片已生成，可人工核对。' }
+  if (asset.options.unchecked) finding = { readable: true, watermark: false, rightsRisk: false,
+    reason: skuLayoutAdded ? '已用有色背景重新构图，保留生图结果中的改动。' : '自动上架图片已生成，可人工核对。' }
   else try {
     const url = await imageUrl(key, asset.tenant_id)
     const target = asset.options.listingConnectionId ?? assetShop(asset.options)
@@ -436,8 +447,16 @@ async function step(asset: Asset) {
         const { area } = await heroContentFrame(canvas.width, canvas.height, asset.options.heroFrame, frame, asset.options.heroFrameInsets)
         size = heroContentSize(area)
       }
-      const taskId = await submitImageTask({ model: asset.model as SuiteModel, prompt: asset.prompt!, imageUrls: refs, size, resolution: asset.options.resolution ?? '1k', quality: asset.options.quality ?? 'medium' })
-      await db.query("UPDATE image_assets SET status='processing',task_id=$2,next_poll_at=now()+interval '8 seconds',lease_until=NULL,error=NULL,updated_at=now() WHERE id=$1", [asset.id, taskId])
+      const updateSkuPrompt = asset.operation === 'sku_restyle' && asset.options.skuRestyleVersion !== SKU_RESTYLE_VERSION
+      const labels = asset.options.skuLabels
+      const prompt = updateSkuPrompt
+        ? skuRestylePrompt(Array.isArray(labels) ? labels.filter(label => typeof label === 'string') : [])
+        : asset.prompt!
+      const taskId = await submitImageTask({ model: asset.model as SuiteModel, prompt, imageUrls: refs, size, resolution: asset.options.resolution ?? '1k', quality: asset.options.quality ?? 'medium' })
+      await db.query(`UPDATE image_assets SET status='processing',task_id=$2,prompt=$3,options=options||$4::jsonb,
+        next_poll_at=now()+interval '8 seconds',lease_until=NULL,error=NULL,updated_at=now() WHERE id=$1`, [
+        asset.id, taskId, prompt, JSON.stringify(updateSkuPrompt ? { skuRestyleVersion: SKU_RESTYLE_VERSION } : {}),
+      ])
       return
     }
     const task = await getImageTask(asset.task_id!)

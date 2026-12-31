@@ -1,0 +1,23 @@
+.collection-sku-heading { display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin-bottom:14px; }
+.collection-sku-heading h3 { margin:0; font-size:16px; }
+.collection-sku-heading > span, .collection-sku-styles legend { color:var(--text-2); font-size:13px; }
+.collection-sku-single { margin:0 0 10px; color:var(--text-2); font-size:13px; overflow-wrap:anywhere; }
+.collection-sku-single strong { color:var(--text); }
+.collection-sku-styles { min-width:0; margin:0 0 14px; padding:0; border:0; }
+.collection-sku-styles legend { margin-bottom:8px; padding:0; }
+.collection-sku-choices { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,168px),1fr)); gap:8px; }
+.collection-sku-choices button { display:flex; align-items:center; gap:8px; min-height:42px; padding:5px 8px; text-align:left; color:var(--text); background:var(--surface); border:1px solid var(--line); border-radius:7px; font:inherit; font-size:13px; overflow-wrap:anywhere; cursor:pointer; }
+.collection-sku-choices button:hover { background:var(--canvas); }
+.collection-sku-choices button[aria-pressed="true"] { color:var(--brand-ink); background:var(--brand-pale); border-color:var(--brand-strong); font-weight:600; }
+.collection-sku-choices img, .collection-sku-spec img { width:34px; height:34px; object-fit:contain; border-radius:4px; background:var(--surface); flex:none; }
+.collection-sku-table { width:100%; border-collapse:collapse; }
+.collection-sku-table th, .collection-sku-table td { padding:9px 8px; text-align:left; border-top:1px solid var(--line); font-size:13px; }
+.collection-sku-table th { color:var(--text-2); font-weight:500; }
+.collection-sku-table :is(th,td):nth-child(n+2) { width:1%; text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.collection-sku-table td:nth-child(2) { color:var(--brand-ink); font-weight:600; }
+.collection-sku-spec { display:flex; align-items:center; gap:7px; overflow-wrap:anywhere; }
+@media (max-width:480px) {
+  .collection-sku-choices { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .collection-sku-choices button, .collection-sku-table th, .collection-sku-table td { padding-inline:5px; font-size:12px; }
+  .collection-sku-choices img { width:25px; height:25px; }
+}

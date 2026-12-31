@@ -1,9 +1,10 @@
 import { BulkBar,PickBox,useSelection } from './BulkSelect'
 import { useCallback,useEffect,useState } from 'react'
 import Pagination,{ useDebounced } from './Pagination'
-import { AlertCircle,Bot,Box,Database,Download,ExternalLink,Inbox,KeyRound,RefreshCw,Search,SearchX,Trash2,TriangleAlert,X } from 'lucide-react'
+import { AlertCircle,Bot,Database,Download,ExternalLink,Inbox,KeyRound,RefreshCw,Search,SearchX,Trash2,TriangleAlert,X } from 'lucide-react'
 import { ApiError,COLLECTOR_EXTENSION_URL,COLLECTOR_SCRIPT_URL,deleteCollectedProduct,getCollectedProduct,getCollectedProducts,type CollectedProductCard,type CollectedProductDetail,type CollectionFacets,type CollectionStage,type SessionUser } from './api'
 import CollectionPromotion from './CollectionPromotion'
+import CollectionSkuPanel from './CollectionSkuPanel'
 import { cancelQueuedCollectedProduct, enqueueCollectedProduct, retryCollectedProducts } from './1688Api'
 import { ProductImagesPanel } from './ImageWorkshop'
 
@@ -79,7 +80,7 @@ export default function ProductCollectionsPage({user}:{user:SessionUser}){
     <span className="goods-source">{item.source==='1688'?'1688':'Alibaba'}</span><span className={`goods-stage stage-${item.stage}`}>{collectionStatus(item)}</span></button>
    <div className="goods-body">
     <button className="goods-title" onClick={()=>void openCollection(item)} title={item.title}>{item.title}</button>
-    <div className="goods-price"><strong>{priceText(item)}</strong><span>{item.variant_count} 个 SKU</span></div>
+    <div className="goods-price"><strong>{priceText(item)}</strong><span>{item.variant_count ? '有商品规格' : '无独立规格'}</span></div>
     <small className="goods-id">ID {item.source_product_id}</small>
     {['attention','queue'].includes(item.stage)&&item.queue_message&&<p className="goods-alert" title={item.queue_message}><TriangleAlert size={13}/>{item.queue_message}</p>}
    </div>
@@ -105,6 +106,23 @@ function CollectorSetup({onClose}:{onClose:()=>void;onNotice:(message:string)=>v
   <li><b>直接采集商品</b><span>点击“采集此商品”，商品会以你的账号保存到采集箱；列表页也支持批量采集。</span></li></ol></section></div>
 }
 
-function CollectionPreview({detail,user,onClose}:{detail:CollectedProductDetail;user:SessionUser;onClose:()=>void}){const p=detail.product;return <div className="drawer-layer"><button className="drawer-scrim" onClick={onClose}/><aside className="record-drawer collection-drawer"><header><div><p className="kicker">{p.source} 原始商品</p><h2>{p.title}</h2></div><button onClick={onClose}><X size={20}/></button></header><div className="collection-detail"><div className="collection-hero">{p.main_image_url&&<img src={p.main_image_url} alt="" referrerPolicy="no-referrer"/>}<div><span>源商品 ID</span><b>{p.source_product_id}</b>{p.seller_name&&<small>{p.seller_name}</small>}{p.category_path&&<small>{p.category_path}</small>}<a href={p.source_url} target="_blank" rel="noreferrer">查看源页面 <ExternalLink size={13}/></a></div></div><div className="collection-facts"><span>{Object.keys(p.attributes).length} 项属性</span>{p.video_url&&<a href={p.video_url} target="_blank" rel="noreferrer">主图视频 <ExternalLink size={12}/></a>}</div><ProductImagesPanel productId={p.id} title={p.title} user={user}/><section><div className="section-head"><div><p className="kicker">原始 SKU 快照</p><h3>{detail.variants.length} 个款式</h3></div></div>{detail.variants.length?<div className="variant-list">{detail.variants.map(v=><article key={v.id}>{v.image_url?<img src={v.image_url} alt="" referrerPolicy="no-referrer"/>:<div className="variant-image-empty"><Box size={17}/></div>}<div><b>{v.label}</b><small>{Object.entries(v.attributes).map(([k,val])=>`${k}: ${val}`).join(' · ')||'暂无规格属性'}</small></div><strong>{v.price==null?(v.price_text||'—'):money(v.price)}</strong><span>{v.stock_text||'库存未知'}</span></article>)}</div>:<p className="tier-empty">该来源商品没有独立 SKU 组合，商品级信息已完整保存。</p>}</section></div></aside></div>}
+function CollectionPreview({detail,user,onClose}:{detail:CollectedProductDetail;user:SessionUser;onClose:()=>void}) {
+ const p=detail.product
+ return <div className="drawer-layer">
+  <button className="drawer-scrim" onClick={onClose}/>
+  <aside className="record-drawer collection-drawer">
+   <header><div><p className="kicker">{p.source} 原始商品</p><h2>{p.title}</h2></div><button onClick={onClose} aria-label="关闭采集详情"><X size={20}/></button></header>
+   <div className="collection-detail">
+    <div className="collection-hero">
+     {p.main_image_url&&<img src={p.main_image_url} alt="" referrerPolicy="no-referrer"/>}
+     <div><span>源商品 ID</span><b>{p.source_product_id}</b>{p.seller_name&&<small>{p.seller_name}</small>}{p.category_path&&<small>{p.category_path}</small>}<a href={p.source_url} target="_blank" rel="noreferrer">查看源页面 <ExternalLink size={13}/></a></div>
+    </div>
+    <div className="collection-facts"><span>{Object.keys(p.attributes).length} 项属性</span>{p.video_url&&<a href={p.video_url} target="_blank" rel="noreferrer">主图视频 <ExternalLink size={12}/></a>}</div>
+    <ProductImagesPanel productId={p.id} title={p.title} user={user}/>
+    <CollectionSkuPanel key={p.id} {...detail}/>
+   </div>
+  </aside>
+ </div>
+}
 
 function Confirm({title,text,action,close,confirm,busy=false}:{title:string;text:string;action:string;close:()=>void;confirm:()=>void;busy?:boolean}){return <div className="dialog-layer"><button className="drawer-scrim" disabled={busy} aria-label="关闭确认" onClick={close}/><section className="confirm-dialog" role="alertdialog" aria-label={title}><div className="confirm-icon"><Trash2 size={20}/></div><h2>{title}</h2><p>{text}</p><div><button disabled={busy} onClick={close}>取消</button><button className="danger" disabled={busy} onClick={confirm}>{action}</button></div></section></div>}
