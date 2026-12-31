@@ -150,6 +150,53 @@ try {
   }
   const drain = async () => { for (let i = 0; i < 3; i++) { await db.query("UPDATE image_assets SET next_poll_at=now() WHERE status IN ('pending','processing')"); await workshop.runImageWorkerOnce() } }
 
+  // The collector gets the credit error during submission, before a source or queue entry is persisted.
+  const publishingRole=(await db.query(`INSERT INTO roles(tenant_id,code,name,permissions)
+    VALUES($1,'fixture_publisher','采集上架测试','["integration:publish"]') RETURNING id`,[tenant])).rows[0].id
+  await db.query('INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)',[actor,publishingRole])
+  const key=(await api('POST','/api/product-collections/access-key')).json().data.key
+  const importProduct=(payload:object)=>app.inject({method:'POST',url:'/api/product-collections/import',headers:{'x-collector-key':key},payload})
+  const submission={source:'1688',sourceProductId:randomUUID(),sourceUrl:'https://detail.1688.com/offer/123.html',
+    title:'采集提交时核对积分',mainImageUrl:cdn('main'),detailImages:[cdn('detail')],sourceCategoryId:'101',
+    targetConnectionId:connection.id,variants:[{label:'黑色',price:39,stock:10,imageUrl:cdn('sku-mark')}]}
+  const setCredits=(credits:number)=>db.query('UPDATE team_ai_settings SET credits=$2 WHERE owner_user_id=$1',[actor,credits])
+  await imageSettings(true)
+  await setCredits(19)
+  const low=await importProduct(submission)
+  assert.equal(low.statusCode,402,low.body)
+  assert.equal(low.json().error,'CREDITS_INSUFFICIENT')
+  assert.match(low.json().message,/至少需要 20 积分，当前剩余 19/)
+  assert.equal((await db.query('SELECT 1 FROM collected_products WHERE tenant_id=$1 AND source_product_id=$2',[tenant,submission.sourceProductId])).rowCount,0)
+  assert.equal((await db.query('SELECT 1 FROM integration_1688_collection_queue_jobs WHERE tenant_id=$1',[tenant])).rowCount,0)
+  assert.equal((await importProduct({...submission,targetConnectionId:undefined})).statusCode,402,'legacy default shop uses the same check')
+  const savedOnly=await importProduct({...submission,targetConnectionId:null})
+  assert.equal(savedOnly.statusCode,201,savedOnly.body)
+  assert.equal(savedOnly.json().data.queuedShop,null)
+  assert.equal((await importProduct({...submission,title:'余额不足时也不能覆盖原采集数据'})).statusCode,402)
+  assert.equal((await db.query('SELECT title FROM collected_products WHERE id=$1',[savedOnly.json().data.id])).rows[0].title,submission.title)
+  await setCredits(20)
+  const minimum=await importProduct(submission)
+  assert.equal(minimum.statusCode,201,minimum.body)
+  assert.equal(minimum.json().data.queuedShop.id,connection.id)
+  await db.query('UPDATE image_workshop_settings SET auto_restyle_sku=true WHERE tenant_id=$1',[tenant])
+  const skuSubmission={...submission,sourceProductId:randomUUID(),
+    variants:[...Array.from({length:11},(_,i)=>({label:`SKU ${i}`,price:39,stock:10,imageUrl:cdn(`sku-${i}`)})),
+      {label:'共用同一 SKU 图片',price:39,stock:10,imageUrl:cdn('sku-0').replace('https:','http:')}]}
+  await setCredits(37)
+  const moreImages=await importProduct(skuSubmission)
+  assert.equal(moreImages.statusCode,402,moreImages.body)
+  assert.match(moreImages.json().message,/19 张图片.*需 38 积分/)
+  await setCredits(38)
+  const enough=await importProduct(skuSubmission)
+  assert.equal(enough.statusCode,201,enough.body)
+  assert.equal((await db.query('SELECT credits FROM team_ai_settings WHERE owner_user_id=$1',[actor])).rows[0].credits,38,'admission only checks the balance')
+  await db.query('UPDATE image_workshop_settings SET auto_restyle_sku=false WHERE tenant_id=$1',[tenant])
+  await setCredits(0)
+  await imageSettings(false)
+  const free=await importProduct({...submission,sourceProductId:randomUUID()})
+  assert.equal(free.statusCode,201,free.body)
+  assert.equal(free.json().data.queuedShop.id,connection.id,'queueing original images costs no credits')
+
   // A team without the listing's credits stops before anything is generated or uploaded.
   await db.query('UPDATE team_ai_settings SET credits=5 WHERE owner_user_id=$1', [actor])
   await imageSettings(true)

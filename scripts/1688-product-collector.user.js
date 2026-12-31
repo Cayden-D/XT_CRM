@@ -4716,7 +4716,7 @@
                 queue.stats.duplicate += 1;
                 showToast("商品已入队或已有上架记录，继续下一个");
             }
-            else if (err.code === "COLLECTOR_SHOP_UNAVAILABLE" || err.code === "COLLECTOR_PUBLISH_FORBIDDEN") {
+            else if (err.code === "COLLECTOR_SHOP_UNAVAILABLE" || err.code === "COLLECTOR_PUBLISH_FORBIDDEN" || err.code === "CREDITS_INSUFFICIENT") {
                 markBatchStopped(queue);
                 document.querySelector(".cc-batch-status")?.remove();
                 showToast(`批量采集已停止：${err.message}`, "error");

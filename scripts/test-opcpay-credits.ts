@@ -136,11 +136,13 @@ try {
 
   const args = { actionId: randomUUID(), skuId: 'points', priceVersion: 1 }
   assert.equal((await data(call('POST', '/purchase', args))).status, 'pending')
+  assert.equal((await data(call('GET'))).purchase?.status, 'pending', 'an unfinished request can be resumed')
   const ready = await data(call('POST', '/purchase', args))
   assert.equal(ready.qrUrl, qrUrl)
   assert.equal(ready.purchaseUrl, undefined)
   assert.equal((await data(call('POST', '/purchase', { ...args, actionId: randomUUID() }))).actionId, args.actionId)
   assert.equal(requests.filter(r => r.path === '/purchase').length, 1)
+  assert.equal((await data(call('GET'))).purchase, null, 'the plan list does not restore the previous QR')
   assert.equal((await call('GET', `/purchase/${args.actionId}`, undefined, signed(outsider))).statusCode, 404)
   assert.equal((await data(call('GET', `/purchase/${args.actionId}?payment=PAID`))).status, 'ready')
 
@@ -177,6 +179,7 @@ try {
   await work(first.id)
   assert.equal((await status(args.actionId)).status, 'delivered')
   assert.equal((await status(args.actionId)).amount, 40)
+  assert.equal((await data(call('GET'))).purchase, null, 'the plan list does not restore completed checkout notices')
   assert.equal(await balance(outsider), 0, 'a moved account still credits the original team')
   assert.deepEqual(await receipts(), [{ owner_user_id: owner, delta: 40 }])
   assert.equal(await runOpCpaySettlementOnce(), false)

@@ -19,14 +19,15 @@ import { apimartConfigured } from '../llm/apimart-image.js'
 // SKU pictures can optionally be restyled, with their original-to-variant mapping retained. A failure stops the job with its reason; nothing falls back to the originals.
 // The wait outlasts the image worker's own retries (generation up to 20 min, saving again for up to 60 min).
 const IMAGE_WAIT_MS=90*60_000,MAX_AUTO_RESUMES=3,IMAGE_POLL_SECONDS=45,MAX_SKU_PICTURES=30,MAX_UPLOAD_ROUNDS=4,MAX_STORAGE_REVIVALS=3
+const MIN_COLLECTION_LISTING_CREDITS=20
 type AutoImageSettings = { suite_model: string; suite_quality: string; auto_restyle_sku: boolean }
 const GENERATED:GeneratedType[]=[...LISTING_MAIN_TYPES,...DETAIL_TYPES]
 const priorSkuReview=(field:string,prefix='')=>`(${LEGACY_SKU_REVIEW_ERRORS.map(error=>`starts_with(${field},'${prefix}${error}')`).join(' OR ')})`
 const recoverableImage=(alias='')=>`coalesce((${alias}operation='sku_restyle' AND ${priorSkuReview(alias+'error')})
   OR (${alias}task_id IS NOT NULL AND (${alias}error LIKE '图片保存到 OSS 失败%' OR ${alias}error LIKE '无法读取已保存的图片%' OR ${alias}error LIKE '生成图片下载失败%')),false)`
 type ImageStep={kind:'wait';message:string}|{kind:'block';message:string}|{kind:'applied';count:number}
-const autoImages=async(tenantId:string)=>{
-  const row=(await db.query('SELECT auto_replace,auto_restyle_sku,suite_model,suite_quality FROM image_workshop_settings WHERE tenant_id=$1',[tenantId])).rows[0]
+const autoImages=async(tenantId:string,client:Pick<PoolClient,'query'>=db)=>{
+  const row=(await client.query('SELECT auto_replace,auto_restyle_sku,suite_model,suite_quality FROM image_workshop_settings WHERE tenant_id=$1',[tenantId])).rows[0]
   return row?.auto_replace&&apimartConfigured()?row as AutoImageSettings:null
 }
 import { collectedSkuAttributes } from './1688-collected-skus.js'
@@ -65,6 +66,14 @@ function listingImageUrl(raw: unknown): string {
     }
   } catch { /* Invalid URL. */ }
   throw new IntegrationError('QUEUE_IMAGE_URL', '商品图片地址无效，请更新图片后重新入队。', 400)
+}
+
+/** Before an image-generating collection can enter the queue, quote the same distinct SKU originals as the worker. */
+export async function requireCollectionListingCredits(client:PoolClient,tenantId:string,actorId:string,variantImages:(string|null)[]){
+  const settings=await autoImages(tenantId,client)
+  if(!settings)return
+  const skuCount=settings.auto_restyle_sku?new Set(variantImages.filter(Boolean).map(listingImageUrl)).size:0
+  await requireListingCredits(tenantId,actorId,GENERATED.length+skuCount,{client,minimum:MIN_COLLECTION_LISTING_CREDITS})
 }
 
 function checkedSource(source:Json,variants:Json[]){

@@ -10,7 +10,7 @@ import { adjustedCollectorPrices } from '../integrations/collector-pricing.js'
 import { collectionQueueMessage, IntegrationError } from '../integrations/1688.js'
 import { collectorExtensionZip } from '../integrations/collector-extension.js'
 import { saveCollectedPackage } from '../integrations/product-attributes.js'
-import { enqueueCollectedProduct, recoverCollectionQueue } from '../integrations/1688-collection-queue.js'
+import { enqueueCollectedProduct, recoverCollectionQueue, requireCollectionListingCredits } from '../integrations/1688-collection-queue.js'
 import { cancelQueuedCollection } from '../integrations/collection-queue-controls.js'
 import { collectedSkuAttributes } from '../integrations/1688-collected-skus.js'
 
@@ -190,9 +190,12 @@ export async function productCollectionRoutes(app:FastifyInstance){
       if(target){
         if(d.source!=='1688')throw new IntegrationError('COLLECTOR_SOURCE_UNSUPPORTED','只有 1688 商品支持采集后自动上架。',400)
         if(!identity.can_publish)throw new IntegrationError('COLLECTOR_PUBLISH_FORBIDDEN','该账号没有选择上架店铺的权限。',403)
-        const shop=(await client.query('SELECT 1 FROM collection_listing_shops WHERE tenant_id=$1 AND connection_id=$2',[tenantId,target])).rows[0]
-        if(!shop)throw new IntegrationError('COLLECTOR_SHOP_UNAVAILABLE','目标店铺不可用，请重新选择已启用自动上架的店铺。',409)
       }
+      const listingShop=d.source==='1688'&&(target||useDefault)
+        ?(await client.query('SELECT 1 FROM collection_listing_shops WHERE tenant_id=$1 AND ($2::uuid IS NULL OR connection_id=$2) LIMIT 1',[tenantId,target])).rows[0]:null
+      if(target&&!listingShop)throw new IntegrationError('COLLECTOR_SHOP_UNAVAILABLE','目标店铺不可用，请重新选择已启用自动上架的店铺。',409)
+      const variantImages=d.variants.map(v=>v.imageUrl)
+      if(listingShop)await requireCollectionListingCredits(client,tenantId,identity.user_id,variantImages)
       const percent=d.priceAdjustmentPercent??Number(previous?.price_adjustment_percent??0)
       const pricing=adjustedCollectorPrices(percent)
       const bounds=collectedPriceBounds({currency:d.currency,price_min:d.priceMin,price_max:d.priceMax,attributes:d.attributes})
@@ -232,6 +235,8 @@ export async function productCollectionRoutes(app:FastifyInstance){
         JOIN integration_1688_connections c ON c.id=j.connection_id AND c.tenant_id=j.tenant_id
         WHERE j.collected_product_id=$1 AND j.status='queued'`,[product.id])).rows[0]
       if(target&&!queued)throw new IntegrationError('COLLECTOR_SHOP_UNAVAILABLE','目标店铺刚刚关闭自动上架，请重新选择。',409)
+      // The default shop can become available after the first lookup. Do not commit a queue entry without its credit check.
+      if(queued&&!listingShop)await requireCollectionListingCredits(client,tenantId,identity.user_id,variantImages)
       await client.query(`INSERT INTO audit_logs(tenant_id,actor_id,action,entity_type,entity_id,after_data,request_id)
         VALUES($1,$2,'collection.import','collected_product',$3,$4,$5)`,
       [tenantId,identity.user_id,product.id,JSON.stringify({source:d.source,sourceProductId:d.sourceProductId,title:d.title,variantCount:d.variants.length,

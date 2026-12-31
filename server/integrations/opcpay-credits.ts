@@ -34,6 +34,7 @@ type Sku = { skuId: string; priceVersion: number }
 const checkoutReason = '支付宝套餐充值至 CRM 团队积分'
 const maxPoints = 99_999_999
 const maxBalance = 2_147_483_647
+const defaultQrLifetimeMs = 15 * 60_000
 const paymentWindowMs = 48 * 60 * 60_000
 const unavailable = () => new IntegrationError('OPCPAY_UNAVAILABLE', '支付宝积分充值暂不可用，请稍后刷新。', 503)
 const getPay = () => {
@@ -68,7 +69,7 @@ const pointsOf = (option: ChargingOption) => option.billing_mode === 'QUANTITY' 
   ? option.quota_amount! : null
 
 const operationSummary = (row: Checkout) => {
-  const expired = row.status === 'ready' && row.expires_at !== null && row.expires_at.getTime() <= Date.now()
+  const expired = row.status === 'ready' && (row.expires_at?.getTime() ?? row.created_at.getTime() + defaultQrLifetimeMs) <= Date.now()
   const status = row.status !== 'ready' ? row.status
     : row.redemption_status === 'delivered' ? 'delivered'
     : row.payment_status === 'review' || row.redemption_status === 'failed' ? 'review'
@@ -98,7 +99,9 @@ async function checkout(scope: Scope, actionId: string | null = null, sku?: Sku,
 export async function creditTopUp(scope: Scope) {
   const pay = getPay()
   if (!pay) return { enabled: false, plans: [], purchase: null }
-  const purchase = await checkout(scope)
+  const latest = await checkout(scope)
+  // Only an unresolved request needs a recovery entry. A QR code or completed notice belongs to the current checkout.
+  const purchase = latest?.status === 'pending' ? latest : null
   const current = await profile(pay).catch(error => {
     if (!purchase) throw error
     return null

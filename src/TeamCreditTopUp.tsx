@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { CreditCard, LoaderCircle, RefreshCw } from 'lucide-react'
+import { CreditCard, LoaderCircle, RefreshCw, X } from 'lucide-react'
 import { request } from './api'
 
 const endpoint = '/api/users/team/credits/top-up'
@@ -18,9 +18,10 @@ type Purchase = {
 }
 type TopUp = { enabled: false } | { enabled: true; plans: Plan[]; purchase: Purchase | null }
 
-export default function TeamCreditTopUp({ onDelivered }: { onDelivered: () => void }) {
+export default function TeamCreditTopUp({ onBalanceChanged }: { onBalanceChanged: () => void }) {
   const [data, setData] = useState<TopUp | null>(null)
   const [purchase, setPurchase] = useState<Purchase | null>(null)
+  const [checkoutOpen, setCheckoutOpen] = useState(false)
   const [revision, setRevision] = useState(0)
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -29,9 +30,9 @@ export default function TeamCreditTopUp({ onDelivered }: { onDelivered: () => vo
   const running = useRef(false)
   const attempt = useRef<(Pick<Plan, 'skuId' | 'priceVersion'> & { actionId: string }) | null>(null)
   const delivered = useRef<string | null>(null)
-  const notifyDelivery = useRef(onDelivered)
+  const notifyDelivery = useRef(onBalanceChanged)
 
-  useEffect(() => { notifyDelivery.current = onDelivered }, [onDelivered])
+  useEffect(() => { notifyDelivery.current = onBalanceChanged }, [onBalanceChanged])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -40,7 +41,6 @@ export default function TeamCreditTopUp({ onDelivered }: { onDelivered: () => vo
       .then(({ data: result }) => {
         if (controller.signal.aborted) return
         setData(result)
-        setPurchase(result.enabled ? result.purchase : null)
       })
       .catch(cause => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '读取充值套餐失败。') })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
@@ -69,9 +69,13 @@ export default function TeamCreditTopUp({ onDelivered }: { onDelivered: () => vo
   }, [watchedId])
 
   useEffect(() => {
-    if (purchase?.status !== 'delivered' || delivered.current === purchase.actionId) return
-    delivered.current = purchase.actionId
-    notifyDelivery.current()
+    if (purchase?.status !== 'delivered') return
+    if (delivered.current !== purchase.actionId) {
+      delivered.current = purchase.actionId
+      notifyDelivery.current()
+    }
+    const timer = setTimeout(() => setCheckoutOpen(false), 6000)
+    return () => clearTimeout(timer)
   }, [purchase])
 
   const buy = async (skuId: string, priceVersion: number, actionId?: string) => {
@@ -86,6 +90,8 @@ export default function TeamCreditTopUp({ onDelivered }: { onDelivered: () => vo
     try {
       const { data: result } = await request<{ data: Purchase }>(`${endpoint}/purchase`, { method: 'POST', body: JSON.stringify(attempt.current) })
       setPurchase(result)
+      setCheckoutOpen(true)
+      setData(current => current?.enabled ? { ...current, purchase: result.status === 'pending' ? result : null } : current)
       if (result.status !== 'pending') attempt.current = null
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '购买入口暂不可用，请重试。')
@@ -97,7 +103,9 @@ export default function TeamCreditTopUp({ onDelivered }: { onDelivered: () => vo
 
   const plans = data?.enabled ? data.plans : []
   const disabled = busy || loading
-  const checkout = purchase && <CheckoutPanel purchase={purchase} pollError={pollError} disabled={disabled} onRestore={() => {
+  const recovery = data?.enabled && data.purchase?.status === 'pending' ? data.purchase : null
+  const checkout = purchase && checkoutOpen && <CheckoutPanel purchase={purchase} pollError={pollError} disabled={disabled}
+    onClose={() => setCheckoutOpen(false)} onRestore={() => {
     if (purchase.skuId && purchase.priceVersion !== null) void buy(purchase.skuId, purchase.priceVersion, purchase.actionId)
   }} />
   const checkoutOnPlan = plans.some(plan => plan.skuId === purchase?.skuId)
@@ -105,16 +113,22 @@ export default function TeamCreditTopUp({ onDelivered }: { onDelivered: () => vo
     <div className="team-credits-recharge-heading">
       <h3 id="team-credits-recharge-title"><CreditCard size={17} aria-hidden="true" />支付宝充值</h3>
       <button className="shop-button" type="button" disabled={disabled} onClick={() => {
-        setError(''); setPollError(false); setRevision(value => value + 1)
+        setCheckoutOpen(false); setError(''); setPollError(false); setRevision(value => value + 1); onBalanceChanged()
       }}>
         {disabled ? <LoaderCircle className="spin" size={15} aria-hidden="true" /> : <RefreshCw size={15} aria-hidden="true" />}刷新充值
       </button>
     </div>
     {error && <p className="shop-feedback error" role="alert">{error}</p>}
+    {recovery && !checkoutOpen && <div className="team-credits-recharge-heading">
+      <p>有一笔购买入口待确认。</p>
+      <button className="shop-button" type="button" disabled={disabled} onClick={() => {
+        if (recovery.skuId && recovery.priceVersion !== null) void buy(recovery.skuId, recovery.priceVersion, recovery.actionId)
+      }}>恢复购买入口</button>
+    </div>}
     {plans.length > 0 ? <ul className="team-credits-plans">
       {plans.map(plan => <li key={plan.skuId}>
         <span><strong>{plan.name}</strong><small>{formatPoints.format(plan.points)} 积分</small></span>
-        <button className="shop-button" type="button" disabled={disabled || purchase?.status === 'pending'}
+        <button className="shop-button" type="button" disabled={disabled || Boolean(recovery)}
           onClick={() => void buy(plan.skuId, plan.priceVersion)} aria-label={`购买${plan.name}，¥${plan.price}`}>¥{plan.price} 购买</button>
         {purchase?.skuId === plan.skuId && checkout}
       </li>)}
@@ -136,19 +150,22 @@ const statusLabels = {
   closed: '订单超过平台查单时限，付款结果待核对。',
 }
 
-function CheckoutPanel({ purchase, pollError, disabled, onRestore }: {
-  purchase: Purchase; pollError: boolean; disabled: boolean; onRestore: () => void
+function CheckoutPanel({ purchase, pollError, disabled, onClose, onRestore }: {
+  purchase: Purchase; pollError: boolean; disabled: boolean; onClose: () => void; onRestore: () => void
 }) {
   const [brokenUrl, setBrokenUrl] = useState<string | null>(null)
   const qr = purchase.qrUrl
   const showQr = qr && brokenUrl !== qr
   return <div className="team-credits-checkout">
-    <div role="status">
-      <strong>{purchase.status === 'delivered'
-        ? `支付成功，已到账 ${formatPoints.format(purchase.amount ?? 0)} 积分`
-        : statusLabels[purchase.status]}</strong>
-      {showQr && <p>请使用支付宝扫码。付款确认后，积分会自动到账。</p>}
-      {purchase.status === 'expired' && purchase.monitoring && <p>已付款的订单仍在自动核实。</p>}
+    <div className="team-credits-checkout-heading">
+      <div role="status">
+        <strong>{purchase.status === 'delivered'
+          ? `支付成功，已到账 ${formatPoints.format(purchase.amount ?? 0)} 积分`
+          : statusLabels[purchase.status]}</strong>
+        {showQr && <p>请使用支付宝扫码。付款确认后，积分会自动到账。</p>}
+        {purchase.status === 'expired' && purchase.monitoring && <p>已付款的订单仍在自动核实。</p>}
+      </div>
+      <button className="shop-icon" type="button" aria-label="关闭充值状态" onClick={onClose}><X size={16} aria-hidden="true" /></button>
     </div>
     {showQr && <img src={qr} alt="支付宝充值二维码" width={192} height={192} referrerPolicy="no-referrer"
       onError={() => setBrokenUrl(qr)} />}

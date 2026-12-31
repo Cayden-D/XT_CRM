@@ -51,9 +51,14 @@ export async function defaultTeam(tenantId: string): Promise<Pick<Team, 'textMod
 const insufficient = (credits: number, imageCount: number) => new IntegrationError('CREDITS_INSUFFICIENT', `团队积分不足：本次改动 ${imageCount} 张图片 × ${CREDITS_PER_IMAGE} 积分，需 ${imageCount * CREDITS_PER_IMAGE} 积分，当前剩余 ${credits}。请前往「我的积分」查看充值方式，或联系超级管理员调整额度。`, 402)
 
 /** Check the actual planned batch before generation; final settlement is based on submitted, applied pictures. */
-export async function requireListingCredits(tenantId: string, userId: string, imageCount: number) {
+export async function requireListingCredits(tenantId: string, userId: string, imageCount: number,
+  { client = db, minimum = 0 }: { client?: Queryable; minimum?: number } = {}) {
   if (!Number.isSafeInteger(imageCount) || imageCount < 0) throw new IntegrationError('IMAGE_BILLING_INVALID', '图片计费数量无效。', 409)
-  const team = await teamOf(tenantId, userId)
+  const team = await teamOf(tenantId, userId, client)
+  if (!team.unlimited && team.credits < minimum) {
+    const required = Math.max(minimum, imageCount * CREDITS_PER_IMAGE)
+    throw new IntegrationError('CREDITS_INSUFFICIENT', `团队积分不足：采集后自动上架至少需要 ${required} 积分，当前剩余 ${team.credits}。请先充值，或选择「仅保存到采集箱」。`, 402)
+  }
   if (!team.unlimited && team.credits < imageCount * CREDITS_PER_IMAGE) throw insufficient(team.credits, imageCount)
   return team
 }

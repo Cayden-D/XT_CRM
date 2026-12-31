@@ -35,6 +35,7 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeSt
 export default function TeamCreditsPage({ onBalanceChanged }: { onBalanceChanged: () => void }) {
   const [query, setQuery] = useState({ page: 1 })
   const [activity, setActivity] = useState<CreditActivity | null>(null)
+  const [rechargeRevision, setRechargeRevision] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const refresh = () => { setQuery({ page: 1 }); onBalanceChanged() }
@@ -56,7 +57,9 @@ export default function TeamCreditsPage({ onBalanceChanged }: { onBalanceChanged
         <h2>我的积分</h2>
         {activity && <p>{activity.name} 团队 · 团队成员共用积分</p>}
       </div>
-      <button type="button" className="shop-button" onClick={refresh} disabled={loading}>
+      <button type="button" className="shop-button" onClick={() => {
+        refresh(); setRechargeRevision(value => value + 1)
+      }} disabled={loading}>
         <RefreshCw size={15} aria-hidden="true" />刷新
       </button>
     </header>
@@ -67,7 +70,7 @@ export default function TeamCreditsPage({ onBalanceChanged }: { onBalanceChanged
         <div><dt>积分余额</dt><dd><strong>{activity.unlimited ? '不限额度' : pointsFormat.format(activity.credits)}</strong>{!activity.unlimited && ' 积分'}</dd></div>
         {!activity.unlimited && <div><dt>改动图片单价</dt><dd><strong>{pointsFormat.format(activity.perImage)}</strong> 积分 / 张（主图、详情、SKU）</dd></div>}
       </dl>
-      {!activity.unlimited && <TeamCreditTopUp onDelivered={refresh} />}
+      {!activity.unlimited && <TeamCreditTopUp key={rechargeRevision} onBalanceChanged={refresh} />}
       <section className="team-credits-activity" aria-labelledby="team-credits-records" aria-busy={loading}>
         <h3 id="team-credits-records">积分明细</h3>
         {activity.ledger.length > 0 ? <div className="shop-table-scroll">
